@@ -800,10 +800,30 @@ struct PerAccumulatorDynFilter {
 }
 
 /// Aggregate types that are supported for dynamic filter in `AggregateExec`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DynamicFilterAggregateType {
     Min,
     Max,
+}
+
+impl AggrDynFilter {
+    /// Returns true if `self` and `other` describe the same aggregate kinds,
+    /// indices, and input column references.
+    fn matches_spec(&self, other: &Self) -> bool {
+        let self_children = self.filter.children();
+        let other_children = other.filter.children();
+        self.accumulator_dyn_filter_info.len() == other.accumulator_dyn_filter_info.len()
+            && self
+                .accumulator_dyn_filter_info
+                .iter()
+                .zip(&other.accumulator_dyn_filter_info)
+                .all(|(a, b)| a.aggr_type == b.aggr_type && a.aggr_index == b.aggr_index)
+            && self_children.len() == other_children.len()
+            && self_children
+                .iter()
+                .zip(other_children.iter())
+                .all(|(a, b)| a.eq(b))
+    }
 }
 
 /// Configuration for limit-based optimizations in aggregation
@@ -10389,6 +10409,319 @@ mod tests {
 
         let current_expr = dyn_filter.filter.current()?;
         assert_eq!(format!("{current_expr}"), format!("{}", lit(true)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn with_new_aggr_exprs_recomputes_required_input_ordering() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let input = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".into())]);
+
+        let build_array_agg = |ordered: bool| -> Result<Arc<AggregateFunctionExpr>> {
+            let mut builder =
+                AggregateExprBuilder::new(array_agg_udaf(), vec![col("b", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("agg_b");
+            if ordered {
+                builder = builder.order_by(vec![PhysicalSortExpr::new(
+                    col("b", &schema)?,
+                    SortOptions::default(),
+                )]);
+            }
+            Ok(Arc::new(builder.build()?))
+        };
+
+        let exec = AggregateExec::try_new(
+            AggregateMode::Single,
+            group_by,
+            vec![build_array_agg(false)?],
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?;
+        assert!(exec.required_input_ordering().iter().all(Option::is_none));
+
+        // Replacing with an ordered aggregate must introduce the ordering requirement.
+        let ordered = exec.with_new_aggr_exprs(vec![build_array_agg(true)?])?;
+        assert!(
+            ordered
+                .required_input_ordering()
+                .iter()
+                .any(Option::is_some)
+        );
+
+        // Replacing back with an unordered aggregate drops the ordering requirement.
+        let unordered = ordered.with_new_aggr_exprs(vec![build_array_agg(false)?])?;
+        assert!(
+            unordered
+                .required_input_ordering()
+                .iter()
+                .all(Option::is_none)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn with_new_aggr_exprs_validates_output_schema() -> Result<()> {
+        use datafusion_functions_aggregate::min_max::max_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, true),
+            Field::new("c", DataType::Utf8, true),
+            Field::new("d", DataType::Int64, true)
+                .with_metadata(HashMap::from([("k".into(), "v".into())])),
+        ]));
+        let input = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".into())]);
+
+        let min_b = Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("b", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg_col")
+                .build()?,
+        );
+        let exec = AggregateExec::try_new(
+            AggregateMode::Single,
+            group_by,
+            vec![Arc::clone(&min_b)],
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?;
+
+        // Compatible replacement with a different alias preserves the original output schema.
+        let max_b_renamed = Arc::new(
+            AggregateExprBuilder::new(max_udaf(), vec![col("b", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("other_name")
+                .build()?,
+        );
+        let rewritten = exec.with_new_aggr_exprs(vec![max_b_renamed])?;
+        assert_eq!(rewritten.schema(), exec.schema());
+
+        // Type mismatch must error.
+        let min_c = Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("c", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg_col")
+                .build()?,
+        );
+        assert!(exec.with_new_aggr_exprs(vec![min_c]).is_err());
+
+        // Nullability mismatch must error (`count` is non-nullable, `min` is nullable).
+        let count_b = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("b", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg_col")
+                .build()?,
+        );
+        assert!(exec.with_new_aggr_exprs(vec![count_b]).is_err());
+
+        // Field metadata mismatch must error.
+        let min_d = Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("d", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg_col")
+                .build()?,
+        );
+        assert_ne!(min_d.field().metadata(), min_b.field().metadata());
+        assert!(exec.with_new_aggr_exprs(vec![min_d]).is_err());
+
+        // Field count mismatch must error.
+        assert!(
+            exec.with_new_aggr_exprs(vec![Arc::clone(&min_b), min_b])
+                .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn with_new_aggr_exprs_updates_dynamic_filter() -> Result<()> {
+        use datafusion_functions_aggregate::min_max::max_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let input = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+
+        let min_a = Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg")
+                .build()?,
+        );
+        let exec = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![]),
+            vec![min_a],
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?;
+        let orig_df_id = exec
+            .dynamic_filter
+            .as_ref()
+            .expect("partial min should initialize dynamic filter")
+            .filter
+            .expression_id();
+
+        // A freshly allocated `min(a)` describes the same dynamic filter, so the
+        // existing filter instance (and any pushdown link) is preserved.
+        let min_a_new = Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg")
+                .build()?,
+        );
+        let same_spec = exec.with_new_aggr_exprs(vec![min_a_new])?;
+        assert_eq!(
+            same_spec
+                .dynamic_filter
+                .as_ref()
+                .expect("dynamic filter should be kept")
+                .filter
+                .expression_id(),
+            orig_df_id
+        );
+
+        // Replacing `min(a)` with `max(a)` must rebuild the dynamic filter with Max.
+        let max_a = Arc::new(
+            AggregateExprBuilder::new(max_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg")
+                .build()?,
+        );
+        let max_exec = exec.with_new_aggr_exprs(vec![max_a])?;
+        let max_df = max_exec
+            .dynamic_filter
+            .as_ref()
+            .expect("partial max should have dynamic filter");
+        assert_ne!(max_df.filter.expression_id(), orig_df_id);
+        assert_eq!(
+            max_df.accumulator_dyn_filter_info[0].aggr_type,
+            DynamicFilterAggregateType::Max
+        );
+
+        // Replacing `min(a)` with `min(b)` must rebuild the dynamic filter for column `b`.
+        let min_b = Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("b", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg")
+                .build()?,
+        );
+        let min_b_exec = exec.with_new_aggr_exprs(vec![min_b])?;
+        let min_b_df = min_b_exec
+            .dynamic_filter
+            .as_ref()
+            .expect("partial min(b) should have dynamic filter");
+        assert_ne!(min_b_df.filter.expression_id(), orig_df_id);
+        assert!(min_b_df.filter.children()[0].eq(&col("b", &schema)?));
+
+        // Replacing `min(a)` with `sum(a)` (not dynamic-filterable) drops the filter.
+        let sum_a = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg")
+                .build()?,
+        );
+        let sum_exec = exec.with_new_aggr_exprs(vec![sum_a])?;
+        assert!(sum_exec.dynamic_filter.is_none());
+
+        // Replacing `sum(a)` back with `min(a)` creates a fresh dynamic filter.
+        let min_a_again = Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg")
+                .build()?,
+        );
+        let rebuilt = sum_exec.with_new_aggr_exprs(vec![min_a_again])?;
+        assert!(rebuilt.dynamic_filter.is_some());
+
+        Ok(())
+    }
+
+    #[test]
+    fn with_new_aggr_exprs_short_circuits_by_pointer_not_partial_eq() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let input = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".into())]);
+
+        let count_b = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("b", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("cnt")
+                .build()?,
+        );
+        let count_distinct_b = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("b", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("cnt")
+                .distinct()
+                .build()?,
+        );
+        // `AggregateFunctionExpr::PartialEq` ignores `distinct`.
+        assert_eq!(count_b, count_distinct_b);
+
+        let exec = AggregateExec::try_new(
+            AggregateMode::Single,
+            group_by,
+            vec![count_b],
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?;
+        assert!(!exec.aggr_expr()[0].is_distinct());
+
+        let rewritten = exec.with_new_aggr_exprs(vec![count_distinct_b])?;
+        assert!(rewritten.aggr_expr()[0].is_distinct());
+
+        // Passing the exact same `Arc` preserves TopK specialization, while a
+        // replacement `Arc` drops it.
+        let min_b = Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("b", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("min_b")
+                .build()?,
+        );
+        let topk_exec = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".into())]),
+            vec![Arc::clone(&min_b)],
+            vec![None],
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            Arc::clone(&schema),
+        )?
+        .try_optimize_topk(10, "min_b", SortOptions::new(false, false))
+        .expect("min(b) should qualify for TopK")
+        .data;
+        assert!(topk_exec.limit_options().is_some());
+
+        let kept = topk_exec.with_new_aggr_exprs(vec![Arc::clone(&min_b)])?;
+        assert!(kept.limit_options().is_some());
+
+        let min_b_new = Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("b", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("min_b")
+                .build()?,
+        );
+        let dropped = topk_exec.with_new_aggr_exprs(vec![min_b_new])?;
+        assert!(dropped.limit_options().is_none());
 
         Ok(())
     }

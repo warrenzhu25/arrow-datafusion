@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use arrow::compute::SortOptions;
 use arrow::datatypes::DataType;
-use arrow_schema::FieldRef;
-use datafusion_common::Result;
+use arrow_schema::{FieldRef, Schema};
 use datafusion_common::tree_node::Transformed;
+use datafusion_common::{Result, internal_err};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::physical_exprs_equal;
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
@@ -20,7 +20,7 @@ use super::topk::hash_table::is_supported_hash_key_type;
 use super::topk::heap::is_supported_heap_type;
 use super::{
     AggregateExec, AggregateKind, AggregateMode, GroupClusteringMode,
-    aggregate_expressions,
+    aggregate_expressions, create_schema,
 };
 use crate::execution_plan::EmissionType;
 use crate::metrics::ExecutionPlanMetricsSet;
@@ -328,10 +328,14 @@ impl AggregateExec {
     // ========================================================================
     // OptimizeAggregateOrder
     // ========================================================================
-    /// Clone with replacement aggregate expressions.
+    /// Clone with replacement aggregate expressions, recomputing derived
+    /// ordering requirements, plan properties, and dynamic filter state.
     ///
-    /// The caller must preserve the schema, filters, and ordering requirements.
-    /// Changing expressions in a TopK aggregate drops its specialization.
+    /// Keeps the existing output schema (preserving field names) and returns an
+    /// error if the replacement expressions change the number of output fields
+    /// or any field's data type, nullability, or metadata. Changing expressions
+    /// in a specialized (TopK or DistinctLimit) aggregate drops its
+    /// specialization.
     ///
     /// # Public Only for Internal Use:
     ///
@@ -342,33 +346,43 @@ impl AggregateExec {
     pub fn with_new_aggr_exprs(
         &self,
         aggr_expr: impl Into<Arc<[Arc<AggregateFunctionExpr>]>>,
-    ) -> Self {
+    ) -> Result<Self> {
         let aggr_expr = aggr_expr.into();
-        let mut new = self.clone();
-        match &mut new.kind {
-            AggregateKind::General { aggr_expr: old, .. } => *old = aggr_expr,
-            AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. }
-                if aggr_expr.is_empty() => {}
-            // Ordering optimization can revisit an existing TopK with the
-            // same expressions. Preserve its specialization in that case.
-            AggregateKind::TopKMinMax {
-                aggr_expr: existing,
-                ..
-            } if matches!(aggr_expr.as_ref(), [new] if Arc::ptr_eq(existing, new)) => {}
-            AggregateKind::DistinctLimit { group_by, .. }
-            | AggregateKind::TopKMinMax { group_by, .. }
-            | AggregateKind::TopKDistinct { group_by, .. } => {
-                // A replacement expression cannot inherit a specialization
-                // validated for the previous aggregate.
-                new.kind = AggregateKind::General {
-                    group_by: Arc::clone(group_by),
-                    filter_expr: vec![None; aggr_expr.len()].into(),
-                    aggr_expr,
-                };
-            }
+        // Compare by allocation rather than `PartialEq`, because
+        // `AggregateFunctionExpr`'s `PartialEq` ignores DISTINCT, IGNORE NULLS,
+        // and ORDER BY.
+        if aggr_expr.len() == self.aggr_expr().len()
+            && aggr_expr
+                .iter()
+                .zip(self.aggr_expr())
+                .all(|(new, existing)| Arc::ptr_eq(new, existing))
+        {
+            let mut new = self.clone();
+            new.metrics = ExecutionPlanMetricsSet::new();
+            return Ok(new);
         }
-        new.metrics = ExecutionPlanMetricsSet::new();
-        new
+
+        let replacement_schema =
+            create_schema(&self.input.schema(), self.group_by(), &aggr_expr, self.mode)?;
+        validate_schema_compatibility(&replacement_schema, &self.schema)?;
+
+        let mut new = AggregateExec::try_new_with_schema(
+            self.mode,
+            Arc::clone(self.group_by()),
+            aggr_expr.to_vec(),
+            self.clone_filter_exprs(),
+            Arc::clone(&self.input),
+            Arc::clone(&self.input_schema),
+            Arc::clone(&self.schema),
+        )?;
+
+        if let (Some(old_df), Some(new_df)) = (&self.dynamic_filter, &new.dynamic_filter)
+            && old_df.matches_spec(new_df)
+        {
+            new.dynamic_filter = Some(Arc::clone(old_df));
+        }
+
+        Ok(new)
     }
 
     // ========================================================================
@@ -599,4 +613,37 @@ impl AggregateExec {
 #[doc(hidden)]
 pub fn topk_types_supported(key_type: &DataType, value_type: &DataType) -> bool {
     is_supported_hash_key_type(key_type) && is_supported_heap_type(value_type)
+}
+
+fn validate_schema_compatibility(replacement: &Schema, existing: &Schema) -> Result<()> {
+    if replacement.fields().len() != existing.fields().len() {
+        return internal_err!(
+            "Replacement aggregate expressions produce {} fields, expected {}",
+            replacement.fields().len(),
+            existing.fields().len()
+        );
+    }
+    for (idx, (replacement_field, existing_field)) in replacement
+        .fields()
+        .iter()
+        .zip(existing.fields())
+        .enumerate()
+    {
+        if replacement_field.data_type() != existing_field.data_type()
+            || replacement_field.is_nullable() != existing_field.is_nullable()
+            || replacement_field.metadata() != existing_field.metadata()
+        {
+            return internal_err!(
+                "Replacement aggregate expressions changed output field {idx} ({}): expected type {:?} (nullable={}, metadata={:?}), got {:?} (nullable={}, metadata={:?})",
+                existing_field.name(),
+                existing_field.data_type(),
+                existing_field.is_nullable(),
+                existing_field.metadata(),
+                replacement_field.data_type(),
+                replacement_field.is_nullable(),
+                replacement_field.metadata()
+            );
+        }
+    }
+    Ok(())
 }
