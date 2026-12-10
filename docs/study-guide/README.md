@@ -1,3 +1,5 @@
+> **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](datafusion-study-guide-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](datafusion-study-guide-zh-CN.epub)
+
 # Apache DataFusion 原理与核心源码深度导读
 
 > **源码基准**：Apache DataFusion `57.0.0-dev`（commit `f0eac78`，Rust 2024 Edition，Apache Arrow `60.2.0`）。
