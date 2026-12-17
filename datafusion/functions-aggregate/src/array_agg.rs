@@ -651,7 +651,8 @@ impl ArrayAggGroupsAccumulator {
                 // Compact mixed batches so retained rows no longer pin the
                 // original array.
                 let retained_rows = UInt32Array::from(retained_rows);
-                arrow::compute::take(batch.as_ref(), &retained_rows, None)?
+                let taken = arrow::compute::take(batch.as_ref(), &retained_rows, None)?;
+                gc_dictionary_array(taken)?
             };
 
             batches.push(batch);
@@ -783,7 +784,8 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
 
             let sources: Vec<&dyn Array> =
                 self.batches.iter().map(|b| b.as_ref()).collect();
-            arrow::compute::interleave(&sources, &interleave_indices)?
+            let flat_values = arrow::compute::interleave(&sources, &interleave_indices)?;
+            gc_dictionary_array(flat_values)?
         };
 
         // Step 4: Release state for emitted groups.
@@ -872,6 +874,13 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
                 .map(|e| e.capacity() * size_of::<(u32, u32)>())
                 .sum::<usize>()
             + self.batch_entries.capacity() * size_of::<Vec<(u32, u32)>>()
+    }
+}
+
+fn gc_dictionary_array(array: ArrayRef) -> Result<ArrayRef> {
+    match array.as_any_dictionary_opt() {
+        Some(dict) => Ok(garbage_collect_any_dictionary(dict)?),
+        None => Ok(array),
     }
 }
 
@@ -4684,6 +4693,144 @@ mod tests {
         let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
         assert_eq!(vals[0], None); // group 0 got only nulls, all filtered
         assert_eq!(vals[1], Some(vec![Some(1)])); // group 1 got value 1
+
+        Ok(())
+    }
+
+    #[test]
+    fn groups_accumulator_dictionary_evaluate_prunes_unreferenced_values() -> Result<()> {
+        use arrow::array::{DictionaryArray, StringArray};
+        use arrow::datatypes::Int32Type;
+
+        let dict_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(dict_type, true)),
+            false,
+        );
+
+        // Share one dictionary values Arc across batches (as Parquet row groups
+        // or repartitioned batches do) so `interleave` takes its no-merge path
+        // and only dictionary GC prunes unreferenced entries.
+        let shared_dict_values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..500).map(|i| format!("val_{i:04}_{}", "x".repeat(64))),
+        ));
+        let keys_1 = Int32Array::from(vec![Some(3), None, Some(499)]);
+        let batch_1: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            keys_1,
+            Arc::clone(&shared_dict_values),
+        ));
+        let filter_1 = BooleanArray::from(vec![true, true, false]);
+        acc.update_batch(&[batch_1], &[0, 0, 1], Some(&filter_1), 2)?;
+
+        let keys_2 = Int32Array::from(vec![Some(7), Some(200)]);
+        let batch_2: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            keys_2,
+            Arc::clone(&shared_dict_values),
+        ));
+        let filter_2 = BooleanArray::from(vec![true, false]);
+        acc.update_batch(&[batch_2], &[1, 1], Some(&filter_2), 2)?;
+
+        let result = acc.evaluate(EmitTo::All)?;
+        let list = result.as_list::<i32>();
+        let dict = list.values().as_dictionary::<Int32Type>();
+        assert_eq!(dict.values().len(), 2);
+
+        let str_values = dict.values().as_string::<i32>();
+        let group0 = list.value(0);
+        let g0 = group0.as_dictionary::<Int32Type>();
+        assert_eq!(g0.len(), 2);
+        assert_eq!(
+            str_values.value(g0.keys().value(0) as usize),
+            format!("val_0003_{}", "x".repeat(64))
+        );
+        assert!(g0.is_null(1));
+
+        let group1 = list.value(1);
+        let g1 = group1.as_dictionary::<Int32Type>();
+        assert_eq!(g1.len(), 1);
+        assert_eq!(
+            str_values.value(g1.keys().value(0) as usize),
+            format!("val_0007_{}", "x".repeat(64))
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn groups_accumulator_dictionary_emit_first_prunes_emitted_and_retained() -> Result<()>
+    {
+        use arrow::array::{DictionaryArray, StringArray};
+        use arrow::datatypes::Int32Type;
+
+        let dict_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(dict_type, true)),
+            false,
+        );
+
+        let dict_values = Arc::new(StringArray::from_iter_values(
+            (0..200).map(|i| format!("entry_{i:04}_{}", "z".repeat(128))),
+        ));
+        let keys = Int32Array::from(vec![Some(1), Some(2), Some(150)]);
+        let batch: ArrayRef =
+            Arc::new(DictionaryArray::<Int32Type>::new(keys, dict_values));
+        acc.update_batch(&[batch], &[0, 0, 1], None, 2)?;
+
+        let size_before = acc.size();
+        let first = acc.evaluate(EmitTo::First(1))?;
+        let first_dict = first.as_list::<i32>().values().as_dictionary::<Int32Type>();
+        assert_eq!(first_dict.values().len(), 2);
+
+        // Retained batch must also prune its dictionary so EmitTo::First releases memory.
+        assert!(acc.size() < size_before);
+        assert_eq!(acc.batches.len(), 1);
+        assert_eq!(
+            acc.batches[0].as_dictionary::<Int32Type>().values().len(),
+            1
+        );
+
+        let rest = acc.evaluate(EmitTo::All)?;
+        let rest_list = rest.as_list::<i32>();
+        let rest_dict = rest_list.values().as_dictionary::<Int32Type>();
+        assert_eq!(rest_dict.values().len(), 1);
+        assert_eq!(
+            rest_dict
+                .values()
+                .as_string::<i32>()
+                .value(rest_dict.keys().value(0) as usize),
+            format!("entry_0150_{}", "z".repeat(128))
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn groups_accumulator_dictionary_all_null_values() -> Result<()> {
+        use arrow::array::{DictionaryArray, StringArray};
+        use arrow::datatypes::Int32Type;
+
+        let dict_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(dict_type, true)),
+            false,
+        );
+
+        let dict_values = Arc::new(StringArray::from(vec!["unused_a", "unused_b"]));
+        let keys = Int32Array::from(vec![None, None]);
+        let batch: ArrayRef =
+            Arc::new(DictionaryArray::<Int32Type>::new(keys, dict_values));
+        acc.update_batch(&[batch], &[0, 0], None, 1)?;
+
+        let result = acc.evaluate(EmitTo::All)?;
+        let list = result.as_list::<i32>();
+        assert!(!list.is_null(0));
+        let dict = list.values().as_dictionary::<Int32Type>();
+        assert_eq!(dict.len(), 2);
+        assert_eq!(dict.null_count(), 2);
+        assert_eq!(dict.values().len(), 0);
 
         Ok(())
     }
