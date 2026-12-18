@@ -2,58 +2,66 @@
 
 # Apache DataFusion 原理与架构设计：从零读懂现代查询引擎的“乐高底座”
 
-> 面向普通软件工程师的原理与架构设计系列。不需要数据库编译器背景，也不需要熟悉 Rust 异步编程——在打开源码之前，先把每一层的“为什么”和“怎么权衡”讲透。
+> 一本面向软件工程师的 **独立成书版**（Standalone Book）技术专著。无需数据库编译器背景，也不需要翻开几万行 Rust 源码——只读这一本书，就能从第一性原理彻底掌握 Apache DataFusion 的整体架构、SQL 编译、逻辑与物理优化、异步向量化流、Hash Join / 分组聚合 / 外部溢写、内存治理、Trait 扩展体系以及生产调优与排障实战。
 
 ---
 
-## 为什么要先看这组原理博客？
+## 为什么写这本独立专著？
 
-如果你曾经写过 SQL、跑过 Spark 任务，或者用过 DuckDB 分析本地文件，你大概率对查询引擎的内部世界既熟悉又陌生：
+如果你写过 SQL、跑过 Spark 任务，或者用过 DuckDB 分析本地文件，你大概率对现代查询引擎的内部世界既熟悉又好奇：
 
-- 同样一条 `SELECT ... JOIN ... GROUP BY ...`，为什么加一个过滤条件就能快上百倍？
-- 为什么传统数据库一行一行处理数据会慢，而现代分析引擎偏爱按列分批处理？
-- 为什么 InfluxDB 3、GreptimeDB、OpenObserve、Apache Comet 这些定位完全不同的系统，底层却不约而同选择了同一个内核——Apache DataFusion？
+- 同样一条 `SELECT ... JOIN ... GROUP BY ... ORDER BY ... LIMIT`，为什么经过优化器和 Parquet 五级裁剪后能快 **数十倍甚至上百倍**？
+- 为什么默认批大小选在 **8192 行**？这与 CPU L2 缓存容量、缓存行和 SIMD 指令有什么权衡关系？
+- 为什么 `HashJoinExec` 要用开放寻址加扁平 `next` 数组而不是 `HashMap<Key, Vec<usize>>`？`FairSpillPool` 如何靠一行公平除法公式防止多核排序互相饿死？
+- 为什么 InfluxDB 3.0、GreptimeDB、OpenObserve、LanceDB 和 Apache Spark 加速层 Comet，都不约而同选择了同一个内核——**Apache DataFusion**？
 
-直接一头扎进几万行 Rust 源码，很容易迷失在 Trait 定义、泛型约束和 `Pin<Box<dyn Stream>>` 里。本系列博客旨在充当**源码前的原理导游**：用生活化的类比、清晰的 ASCII 架构图和横向竞品对比，先把现代 OLAP 查询引擎的通用套路与 DataFusion 的独特取舍讲明白。
+本书以 **Apache DataFusion 57.0.0-dev**（Apache Arrow 60.2.0）为事实基准，用零门槛的硬件直觉、精确的容量与复杂度算术、严格的 ASCII 架构图以及贯穿全书的真实电商分析 SQL 追踪，把 DataFusion 每一层的核心数据结构、算法权衡与线上避坑经验彻底讲透。
 
 ---
 
-## 阅读路线图
+## 全书阅读路线图（7 章核心专著 + 分类术语表）
 
-本系列共 6 篇，每篇都严格遵循同一条认知路径：**零门槛前置背景 → 现有方案痛点与竞品对比 → 核心设计原理与架构权衡 → 性能收益与适用边界 → 下一步源码入口**。
-
-| 章节 | 文件 | 核心主题 | 你将搞懂的问题 |
+| 章节 | 文件 | 核心主题 | 读完你将彻底掌握 |
 | :--- | :--- | :--- | :--- |
-| 第 00 篇 | [00-why-datafusion.md](00-why-datafusion.md) | 为什么需要 DataFusion | 为什么它是“数据库构建者的乐高底座”？与 DuckDB、Spark、Velox、ClickHouse 的本质差异 |
-| 第 01 篇 | [01-sql-to-logical-plan.md](01-sql-to-logical-plan.md) | 从 SQL 到逻辑计划 | 词法与语法解析、AST、类型绑定、逻辑计划与表达式树如何协作 |
-| 第 02 篇 | [02-query-optimizer-magic.md](02-query-optimizer-magic.md) | 查询优化器的魔法 | 谓词下推、列裁剪、常量折叠、Join 重排与 Parquet 分区剪枝如何让查询快百倍 |
-| 第 03 篇 | [03-physical-plan-and-vectorized-streams.md](03-physical-plan-and-vectorized-streams.md) | 物理执行与异步流式管线 | 火山模型 vs 向量化流式执行、Arrow RecordBatch、多核并行与 Repartitioning |
-| 第 04 篇 | [04-joins-aggregations-and-spilling.md](04-joins-aggregations-and-spilling.md) | Hash Join、分组聚合与内存溢写 | Hash Join vs Sort-Merge Join、两阶段聚合、MemoryPool 与防 OOM 的外部溢写机制 |
-| 第 05 篇 | [05-extensibility-and-embedding-tradeoffs.md](05-extensibility-and-embedding-tradeoffs.md) | 极致可扩展性与嵌入权衡 | 如何靠 `TableProvider`、UDF、自定义规则和 `ObjectStore` 拼出自己的数据库，以及何时需要分布式 |
+| 第 00 章 | [00-why-datafusion.md](00-why-datafusion.md) | 为什么需要 DataFusion | 列存硬件物理学、Arrow `RecordBatch`/`Utf8View`、六大引擎全景对比、40+ Crate 模块化乐高架构与选型决策树 |
+| 第 01 章 | [01-sql-to-logical-plan.md](01-sql-to-logical-plan.md) | 从 SQL 到逻辑计划 | `sqlparser-rs`、`SqlToRel` 与 `ContextProvider` 解耦、`LogicalPlan` 封闭枚举、`DFSchema`、`Expr`、`OuterReferenceColumn` 与 `Analyzer` 类型强转 |
+| 第 02 章 | [02-query-optimizer-magic.md](02-query-optimizer-magic.md) | 查询优化器的魔法 | `TreeNode` 零拷贝重写、RBO 不动点调度器、27 条规则顺序兵法、六大核心改写规则与 Parquet 五级裁剪漏斗（`PruningPredicate`） |
+| 第 03 章 | [03-physical-plan-and-vectorized-streams.md](03-physical-plan-and-vectorized-streams.md) | 物理执行与异步流式管线 | 8192 行 L2 缓存算术、`ExecutionPlan` 与 `SendableRecordBatchStream`、`EquivalenceProperties` 等价属性、三大搬运算子、DataFusion 57 `EnsureRequirements` 与双 Tokio Runtime 隔离 |
+| 第 04 章 | [04-joins-aggregations-and-spilling.md](04-joins-aggregations-and-spilling.md) | Hash Join、分组聚合与内存溢写 | `JoinHashMapU32`、`OnceAsync`、动态过滤下推、`GroupValues`/`GroupsAccumulator`、`SkipAggregationProbe`、`ExternalSorter` 归并安全垫与 `FairSpillPool` 公平防饿死公式 |
+| 第 05 章 | [05-extensibility-and-embedding-tradeoffs.md](05-extensibility-and-embedding-tradeoffs.md) | 极致可扩展性与嵌入权衡 | 六大 Trait 插槽、`TableProvider` 三态下推协议、`ScalarUDF`/`AggregateUDF` 性能陷阱、`ObjectStore` 缓存装饰器、五大工业界案例与三级分布式演进阶梯 |
+| 第 06 章 | [06-production-tuning-pitfalls-and-faq.md](06-production-tuning-pitfalls-and-faq.md) | 生产调优、排障实战与深度 FAQ | 内存/并行度/溢写盘容量公式、15 项核心参数调优矩阵、`EXPLAIN ANALYZE` 逐项解读、六大线上故障根治与 Top 10 面试架构深度问答 |
+| 术语表 | [glossary.md](glossary.md) | 核心术语分类速查 | 覆盖查询引擎、优化器、向量化执行、内存溢写与 Rust 异步习语的中英文对照、示例与章节索引 |
 
 ---
 
-## 全链路全景图（先建立直觉）
+## 全链路架构全景图
 
-贯穿本系列的核心主线，就是一条 SQL 从纯文本变成高速流式结果数据的完整旅程：
+贯穿本书的核心主线，是一条多表分析 SQL（`JOIN + WHERE + GROUP BY + COUNT(DISTINCT) + ORDER BY + LIMIT`）从纯文本蜕变为多核异步流式结果的完整旅程：
 
 ```text
-  SQL 字符串
-      │
-      ▼  [第 01 篇] 词法/语法解析
-  AST (抽象语法树)
-      │
-      ▼  [第 01 篇] 绑定 Schema & 类型推导
-  LogicalPlan (逻辑计划：表达“要算什么”)
-      │
-      ▼  [第 02 篇] Analyzer + Optimizer 规则改写
-  Optimized LogicalPlan (更轻、更早过滤、更少列)
-      │
-      ▼  [第 03/04 篇] 物理规划 + 物理优化
-  PhysicalPlan (物理计划：决定“具体怎么算”)
-      │
-      ▼  [第 03/04 篇] 多核异步拉取执行
-  Stream<RecordBatch> (Apache Arrow 列式内存批流)
+  SQL 字符串 / DataFrame / Substrait / PromQL / InfluxQL
+       │
+       ▼  [第 01 章] DFParser (sqlparser-rs) → SqlToRel → Analyzer
+  类型完备的 LogicalPlan (带 DFSchema 与 Expr 表达式树)
+       │
+       ▼  [第 02 章] TreeNode + Optimizer (27 条 RBO 规则不动点迭代)
+  精瘦 LogicalPlan (列裁剪 + 谓词下推 + 去相关 + Distinct 改写)
+       │
+       ▼  [第 03 章] DefaultPhysicalPlanner + PhysicalOptimizer
+       │             (JoinSelection / FilterPushdown / EnsureReq)
+  多核并行 ExecutionPlan (自动补齐 Repartition / Parallel Sort / TopK)
+       │
+       ▼  [第 03/04 章] ExecutionPlan::execute(partition, TaskContext)
+       │               FairSpillPool + DynamicFilter + Parquet 5级裁剪
+  SendableRecordBatchStream (Tokio 异步流，8192 行/批 Arrow 列式数据)
 ```
 
-读完这 6 篇后，你可以无缝衔接配套的源码导读 [../study-guide/README.md](../study-guide/README.md)，带着清晰的架构地图逐层验证每一处实现细节。
+---
+
+## 推荐阅读方式
+
+- **系统通读（推荐）**：按 `00 → 01 → 02 → 03 → 04 → 05 → 06` 顺序完整精读，建立自顶向下、环环相扣的现代查询引擎知识体系。
+- **架构选型与嵌入式开发速查**：重点精读第 `00`、`05`、`06` 章，快速掌握竞品边界、Trait 扩展契约与生产容量规划。
+- **线上调优与排障应急**：直奔第 `06` 章的容量公式、`EXPLAIN ANALYZE` 指标解读与六大故障清单，再按需回查第 `02`–`04` 章底层原理。
+
+读完本书后，如果你希望进一步逐行对照真实 Rust 仓库代码验证实现细节，可以无缝衔接配套的源码导读系列：[../study-guide/README.md](../study-guide/README.md)。
