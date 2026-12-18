@@ -30,7 +30,7 @@ SELECT age + 'hello' FROM non_existent_table WHERE 1 = 2;
 
 拿到语法树后，查询引擎必须把“怎么写出来的句子”翻译成“数学上要算什么”——这就是埃德加·科德（Edgar F. Codd）在 1970 年奠定的**关系代数（Relational Algebra）**。
 
-SQL 的写法千奇百怪（子查询、CTE、视图、别名、不同方言），但落到关系代数上，绝大多数分析查询都可以归约成少数几个标准算子的组合：
+SQL 的写法千奇百怪（子查询、CTE 即 `WITH` 公用表表达式、视图、别名、不同方言），但落到关系代数上，绝大多数分析查询都可以归约成少数几个标准算子的组合：
 
 - **TableScan（扫描）**：从某张表读出原始数据。
 - **Filter（选择 / σ）**：按布尔谓词筛掉不满足条件的行（对应 `WHERE` / `HAVING`）。
@@ -71,9 +71,9 @@ let batches = df.collect().await?;       // 此时才触发优化与流式执行
 
 这三个角色分工极清晰：
 
-- **`SessionContext`**：对外暴露的轻量会话句柄，内部通过 `Arc<RwLock<SessionState>>` 持有会话状态。它负责管理注册表、UDF、配置项和对象存储。
-- **`SessionState`**：某次查询执行时的**不可变状态快照**（包含 `CatalogProviderList`、`ConfigOptions`、`Analyzer`、`Optimizer`、`QueryPlanner`、`RuntimeEnv`）。每次调用 `ctx.sql()` 时，会快速拍一份 `SessionState` 快照，确保查询执行过程中即使其他并发请求修改了会话配置或注册了新表，也不会干扰当前查询的确定性。
-- **`DataFrame`**：懒求值（Lazy Evaluation）的查询构造器。调用 `ctx.sql(...)` 返回 `DataFrame` 时（除 `CREATE TABLE`、`SET` 等立即生效的 DDL/语句外），DataFusion **连优化器都还没跑，更没有读任何文件**——`DataFrame` 里只是安静地存着一份 `SessionState` 和未优化的 `LogicalPlan`。用户可以继续链式追加 `.filter(...)`、`.limit(...)`，直到真正调用 `.collect().await` 或 `.execute_stream().await` 时，整套优化与执行流水线才会被点燃。
+- **`SessionContext`**：对外暴露的轻量会话句柄，内部通过 `Arc<RwLock<SessionState>>`（`Arc` 为多线程原子引用计数指针，`RwLock` 为并发读写锁）持有会话状态。它负责管理注册表、UDF、配置项和对象存储。
+- **`SessionState`**：某次查询执行时的**不可变状态快照**（包含 `CatalogProviderList` 多目录列表、`ConfigOptions`、`Analyzer`、`Optimizer`、`QueryPlanner` 物理规划器接口、`RuntimeEnv` 持有内存池与磁盘/对象存储的运行时环境）。每次调用 `ctx.sql()` 时，会快速拍一份 `SessionState` 快照，确保查询执行过程中即使其他并发请求修改了会话配置或注册了新表，也不会干扰当前查询的确定性。
+- **`DataFrame`**：懒求值（Lazy Evaluation）的查询构造器。调用 `ctx.sql(...)` 返回 `DataFrame` 时（除 `CREATE TABLE`、`SET` 等立即生效的 DDL 数据定义语言语句外），DataFusion **连优化器都还没跑，更没有读任何文件**——`DataFrame` 里只是安静地存着一份 `SessionState` 和未优化的 `LogicalPlan`。用户可以继续链式追加 `.filter(...)`、`.limit(...)`，直到真正调用 `.collect().await` 或 `.execute_stream().await` 时，整套优化与执行流水线才会被点燃。
 
 ---
 
@@ -89,7 +89,7 @@ let batches = df.collect().await?;       // 此时才触发优化与流式执行
 | 引擎 | SQL 解析方案 | 逻辑计划层设计 | 多前端/自定义 DSL 扩展难度 |
 | :--- | :--- | :--- | :--- |
 | Apache DataFusion | 独立开源库 `sqlparser-rs`，通过 `SqlToRel` 翻译 | 独立 `datafusion-expr` crate（`LogicalPlan` + `Expr`），SQL 与 DataFrame 共享 | 极易：只需翻译出 `LogicalPlan`，即可 100% 复用后续优化与执行 |
-| Apache Spark SQL | ANTLR4 生成 SQL Parser | Catalyst `LogicalPlan`（Scala Case Class 树），SQL 与 DataFrame 统一 | 较易：Catalyst 设计成熟，但强绑定 JVM 与 Scala 生态 |
+| Apache Spark SQL | ANTLR4（开源语法解析器生成工具）生成 SQL Parser | Catalyst `LogicalPlan`（Scala Case Class 树），SQL 与 DataFrame 统一 | 较易：Catalyst 设计成熟，但强绑定 JVM 与 Scala 生态 |
 | DuckDB | 改造自 PostgreSQL 的 C++ Parser（`libpg_query` 演进） | 内部 Bound Logical Plan，高度集成在 C++ 内核中 | 中等：PostgreSQL 方言兼容性极佳，但逻辑层不作为独立库对外暴露 |
 | Meta Velox | 无内置 SQL 解析器 | 无独立逻辑计划层，直接接收外部引擎编译好的执行计划 | 需自行搭建前端与优化器（如配合 Presto 或 Substrait） |
 
@@ -114,7 +114,7 @@ DataFusion 没有把 SQL 解析器写死在核心库里，而是把通用 SQL �
 
 ### 2. 关系代数翻译：`SqlToRel` 与 `ContextProvider` 解耦
 
-拿到 AST（`DFStatement`）后，`SessionState::statement_to_plan` 会构造 `SqlToRel`（意为 SQL to Relational Algebra，致敬 Apache Calcite），把语法树翻译成初始 `LogicalPlan`。
+拿到 AST（`DFStatement`）后，`SessionState::statement_to_plan` 会构造 `SqlToRel`（意为 SQL to Relational Algebra，致敬 Java 生态著名的开源 SQL 优化框架 Apache Calcite），把语法树翻译成初始 `LogicalPlan`。
 
 这里藏着一个极干净的解耦设计：**`datafusion/sql` 这个 crate 完全不依赖 `datafusion/core`，也不依赖任何物理执行代码！** 它是怎么做到的？
 
@@ -192,7 +192,7 @@ SELECT u.name FROM users u
 WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
 ```
 
-在翻译内层子查询 `FROM orders o WHERE o.user_id = u.id` 时，`u.id` 并不在 `orders` 的 `DFSchema` 里。如果找不到列就直接报错，相关子查询就无法编译；于是 `SqlToRel` 会向上查找外层作用域，发现 `u.id` 属于外层 `users` 表，便把它专门标记为 `OuterReferenceColumn(Arc::new(Field::new("id", Int64, false)), Column::from("u.id"))`。这个标记就像一面醒目的小红旗，第 02 章的去相关优化规则（`DecorrelatePredicateSubquery`）看到它，就能精准识别外层依赖，把 O(M × N) 的嵌套循环彻底改写成 O(M + N) 的 `LeftSemi HashJoin`！
+在翻译内层子查询 `FROM orders o WHERE o.user_id = u.id` 时，`u.id` 并不在 `orders` 的 `DFSchema` 里。如果找不到列就直接报错，相关子查询就无法编译；于是 `SqlToRel` 会向上查找外层作用域，发现 `u.id` 属于外层 `users` 表，便把它专门标记为 `OuterReferenceColumn(Arc::new(Field::new("id", Int64, false)), Column::from("u.id"))`。这个标记就像一面醒目的小红旗，第 02 章的去相关优化规则（`DecorrelatePredicateSubquery`）看到它，就能精准识别外层依赖，把 O(M × N) 的嵌套循环彻底改写成 O(M + N) 的 `LeftSemi HashJoin`（左半连接，只返回左表中在右表存在匹配的行且不重复输出）！
 
 ### 5. `Analyzer`（语义分析器）：为什么与 `SqlToRel` 拆成两阶段？
 
@@ -205,11 +205,11 @@ DataFusion 刻意把 **翻译（`SqlToRel`）** 和 **语义分析（`Analyzer`�
 
 `Analyzer` 内置的默认规则非常精炼（注意：通配符 `*` 展开已提前在 `SqlToRel` / `LogicalPlanBuilder` 完成）：
 - **`ResolveGroupingFunction`**：解析并校验 `GROUPING(...)` 函数与 `GROUP BY` / `GROUPING SETS` / `ROLLUP` / `CUBE` 的列合法性。
-- **`TypeCoercion`（核心）**：按照统一的类型提升矩阵，在算术、比较、`UNION`、`IN`、`CASE WHEN` 和函数调用中自动插入 `Expr::Cast`。例如当一侧为 `Int64`（或 `Decimal128`）而另一侧为 `Float64` 时，`TypeCoercion` 会自动插入 `Cast(... AS Float64)`，保证下游向量化内核永远拿到类型严格对齐的 Arrow 数组。
+- **`TypeCoercion`（核心）**：按照统一的类型提升矩阵，在算术、比较、`UNION`、`IN`、`CASE WHEN` 和函数调用中自动插入 `Expr::Cast`。例如当一侧为 `Int64`（或 128 位高精度定点数 `Decimal128`）而另一侧为 `Float64` 时，`TypeCoercion` 会自动插入 `Cast(... AS Float64)`，保证下游向量化内核永远拿到类型严格对齐的 Arrow 数组。
 - **函数重写（`ApplyFunctionRewrites`）**：若会话注册了扩展语法重写器（如特定操作符映射为内置函数），在此阶段统一展开。
 - **内置计划合法性巡检（`check_plan` / `check_subquery_expr`）**：在所有 Analyzer 规则跑完后自动执行，校验标量子查询是否只返回 1 列、聚合函数是否被错误嵌套（如 `SUM(COUNT(x))`）、`WHERE` 子句是否非法包含了聚合函数。
 
-提示：在任意 SQL 前加上 **`EXPLAIN VERBOSE`**，DataFusion 会把 `initial_logical_plan`、每一条 `Analyzer` 与 `Optimizer` 规则改写后的中间计划逐一打印出来，是理解前端编译与排障的最佳显微镜。
+提示：在任意 SQL 前加上 **`EXPLAIN VERBOSE`**（详细计划诊断命令），DataFusion 会把 `initial_logical_plan`、每一条 `Analyzer` 与 `Optimizer` 规则改写后的中间计划逐一打印出来，是理解前端编译与排障的最佳显微镜。
 
 ---
 
@@ -234,7 +234,7 @@ LIMIT 10;
 ```
 
 假设表结构如下：
-- `orders`（50 列）：`order_id: Int64`, `user_id: Int64`, `amount: Int64`, `discount: Float64`, `status: Utf8View`, `order_date: Date32`, ...
+- `orders`（50 列）：`order_id: Int64`, `user_id: Int64`, `amount: Int64`, `discount: Float64`, `status: Utf8View`, `order_date: Date32`（32 位整型天数日期）, ...
 - `users`（30 列）：`id: Int64`, `region: Utf8View`, `tier: Utf8View`, ...
 
 ### 第 1 步：`DFParser` 解析为 AST
@@ -290,16 +290,16 @@ Limit: skip=0, fetch=10
 
 ### 设计带来的核心收益
 
-- **极低编译延迟**：相比 JVM 引擎（如 Spark）首次解析与类加载动辄数百毫秒的预热抖动，Rust 实现的 `sqlparser-rs` + `SqlToRel` + `Analyzer` 对常规分析 SQL 的编译耗时通常在 **0.2–2 ms**（注：包含十余张表 Join 或深层 CTE 的 TPC-DS 级超复杂查询可能需要数十毫秒，可通过 `EXPLAIN ANALYZE` 精确观测），非常适合高并发短查询场景。
-- **零成本接入多查询语言**：因为 `LogicalPlan` 与 SQL 彻底解耦，团队可以轻松在 DataFusion 之上嫁接 PromQL、InfluxQL、GraphQL 或业务专属 JSON 查询 DSL，直接继承整套后端优化器与向量化执行引擎。
+- **极低编译延迟**：相比 JVM 引擎（如 Spark）首次解析与类加载动辄数百毫秒的预热抖动，Rust 实现的 `sqlparser-rs` + `SqlToRel` + `Analyzer` 对常规分析 SQL 的编译耗时通常在 **0.2–2 ms**（注：包含十余张表 Join 或深层 CTE 的 TPC-DS（业界标准的决策支持型数仓基准测试集）级超复杂查询可能需要数十毫秒，可通过 `EXPLAIN ANALYZE` 精确观测），非常适合高并发短查询场景。
+- **零成本接入多查询语言**：因为 `LogicalPlan` 与 SQL 彻底解耦，团队可以轻松在 DataFusion 之上嫁接 PromQL、InfluxQL、GraphQL（开源图式 API 查询语言）或业务专属 JSON 查询 DSL，直接继承整套后端优化器与向量化执行引擎。
 - **编译期防错**：`DFSchema` 限定名机制与独立 `Analyzer` 阶段，把大量可能引起运行时崩溃的类型不匹配与歧义列问题提前拦截在编译期。
 
 ### 生产落地时的四个常见边界与避坑点
 
-1. **外部 Catalog 元数据网络延迟**：DataFusion 默认内置的是轻量级内存目录（`MemoryCatalogProvider`）。如果你的表元数据存在远程 Hive Metastore、AWS Glue 或 Iceberg REST Catalog，每次 `SqlToRel` 查表都发一次远程 RPC 会把 1 ms 的编译拖成 200 ms。生产环境必须在自定义 `CatalogProvider` / `SchemaProvider` 中加上带 TTL 的本地元数据缓存。
+1. **外部 Catalog 元数据网络延迟**：DataFusion 默认内置的是轻量级内存目录（`MemoryCatalogProvider`）。如果你的表元数据存在远程 Hive Metastore、AWS Glue 或 Iceberg REST Catalog（三大主流数据湖元数据目录服务），每次 `SqlToRel` 查表都发一次远程 RPC 会把 1 ms 的编译拖成 200 ms。生产环境必须在自定义 `CatalogProvider` / `SchemaProvider` 中加上带 TTL（生存时间，Time To Live，即缓存过期时长）的本地元数据缓存。
 2. **SQL 方言差异与标识符大小写**：默认 `enable_ident_normalization = true` 会把未加双引号的标识符全部转成小写（遵循 PostgreSQL 风格）。如果你的 Parquet 文件或上游系统列名是大小写敏感的驼峰命名（如 `userId`），在 SQL 中需要写成 `"userId"`，或在配置中显式关闭归一化。
 3. **`Utf8View` 与老旧 UDF 的兼容性**：DataFusion 57 默认将字符串映射为 `Utf8View`。如果你自己编写的自定义 `ScalarUDFImpl` 只匹配了 `DataType::Utf8` 而没处理 `DataType::Utf8View`，运行时会报类型不匹配——务必在 UDF 签名中优先支持 `Utf8View` 或使用 `Coercion` 声明。
-4. **超复杂机器生成 SQL 的解析上限**：某些 BI 工具会生成包含数百层嵌套 `OR` / `UNION` 的 SQL，可能触发默认的 `sql_parser.recursion_limit = 51`。按需调大该参数，并确保开启了 `recursive_protection` feature 防止栈溢出。
+4. **超复杂机器生成 SQL 的解析上限**：某些 BI（商业智能，Business Intelligence，如报表分析工具）工具会生成包含数百层嵌套 `OR` / `UNION` 的 SQL，可能触发默认的 `sql_parser.recursion_limit = 51`。按需调大该参数，并确保开启了 `recursive_protection` feature 防止栈溢出。
 
 ---
 

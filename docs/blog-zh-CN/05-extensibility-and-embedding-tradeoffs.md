@@ -29,6 +29,8 @@ DataFusion 从架构第一天就把 Rust 的 **Trait（接口契约）** 用到�
   [插槽 7] ObjectStore（S3 / GCS / 本地盘 / 装饰器缓存层）
 ```
 
+> **图注（首次出现术语速览）**：`AnalyzerRule`（语义分析规则扩展接口）；`WindowUDFImpl`（用户自定义窗口函数接口，简称 UDWF）；`FileFormat`（Parquet/CSV 等底层文件格式读写抽象）。
+
 更关键的是，DataFusion 通过 `SessionStateBuilder` 让你像组装管线一样精细配置上述所有插槽——既可以全盘使用默认组件，也可以精准替换其中某一个零件。
 
 ---
@@ -39,7 +41,7 @@ DataFusion 从架构第一天就把 Rust 的 **Trait（接口契约）** 用到�
 
 | 对比维度 | 嵌入 Apache DataFusion | 嵌入 DuckDB | 集成 Meta Velox | 基于 Spark SQL 扩展 |
 | :--- | :--- | :--- | :--- | :--- |
-| 接入自有存储的成本 | 极低：实现 `TableProvider` 即获完整 SQL 与下推 | 中等：通过 Table Function 或 C++ Extension | 较高：需自行拼接 SQL 前端与逻辑优化器 | 中等：DataSource V2 成熟，但受限于 JVM |
+| 接入自有存储的成本 | 极低：实现 `TableProvider` 即获完整 SQL 与下推 | 中等：通过 Table Function 或 C++ Extension | 较高：需自行拼接 SQL 前端与逻辑优化器 | 中等：DataSource V2（Spark 现代数据源 API）成熟，但受限于 JVM |
 | 定制优化器与算子能力 | 极强：每层均为公开 Trait，无需 Fork 内核 | 较弱：优化器与核心算子高度封闭在 C++ 内核 | 强：专注 C++ 向量化算子与执行层 | 强（Catalyst 规则易写），但改 Tungsten 执行难 |
 | 跨生态数据互通 | 原生 Arrow，零拷贝对接 Python/Parquet/Flight | 需经 Arrow C Data Interface 转换 | 需在 Velox Vector 与 Arrow 之间转换 | 跨语言/跨进程序列化开销较大 |
 | 长期升级与维护成本 | 低：以标准 Cargo 依赖升级（需包薄适配层） | 中等：适合“原样嵌入”，不适合深度拆改 | 较高：C++ 依赖链与编译构建体系较重 | 中等：集群运维和 JVM 调优负担较重 |
@@ -52,7 +54,7 @@ DataFusion 从架构第一天就把 Rust 的 **Trait（接口契约）** 用到�
 
 ### 插槽 1：`TableProvider` 与三态下推协商协议
 
-`TableProvider`（定义于 `datafusion/session/src/table.rs`，并在 `datafusion/catalog/src/table.rs` 重新导出）是把任何数据源变成“一张 SQL 表”的核心入口之一（此外还支持表函数 `TableFunctionImpl`）。无论是内存数组、自研时序存储、Kafka 流、Elasticsearch 还是远程 gRPC 服务，只要实现它并调用 `ctx.register_table("my_table", provider)`，就能立刻和 Parquet 表做任意 `JOIN`、`GROUP BY` 和窗口函数！
+`TableProvider`（定义于 `datafusion/session/src/table.rs`，并在 `datafusion/catalog/src/table.rs` 重新导出）是把任何数据源变成“一张 SQL 表”的核心入口之一（此外还支持表函数 `TableFunctionImpl`）。无论是内存数组、自研时序存储、Kafka（分布式消息流）、Elasticsearch（全文搜索引擎）还是远程 gRPC 服务，只要实现它并调用 `ctx.register_table("my_table", provider)`，就能立刻和 Parquet 表做任意 `JOIN`、`GROUP BY` 和窗口函数！
 
 它的四个核心方法：
 1. `schema(&self) -> SchemaRef`：返回表的完整 Arrow `Schema`；
@@ -102,7 +104,7 @@ DataFusion 有一个让其他数据库非常羡慕的架构特质：**它的全�
 
 ### 插槽 3：`OptimizerRule`、`LogicalPlan::Extension` 与自定义 `ExecutionPlan`
 
-如果你的产品有极其独特的领域算子——例如向量数据库的 **HNSW 近邻检索算子**、时序数据库的 **PromQL 区间对齐降采样算子**，或分布式引擎的 **跨节点 Arrow Flight Shuffle 算子**——DataFusion 提供了端到端贯通的扩展通路：
+如果你的产品有极其独特的领域算子——例如向量数据库的 **HNSW（分层可导航小世界图，主流向量近似近邻索引）近邻检索算子**、时序数据库的 **PromQL 区间对齐降采样算子**，或分布式引擎的 **跨节点 Arrow Flight Shuffle 算子**——DataFusion 提供了端到端贯通的扩展通路：
 
 1. **定义逻辑节点**：实现 `UserDefinedLogicalNodeCore`，包装进 `LogicalPlan::Extension`；
 2. **编写优化规则**：实现 `OptimizerRule`（通过 `SessionStateBuilder::with_optimizer_rule` 注入），利用 `TreeNode` 把特定的 `Filter + Sort + Limit` 或函数模式改写成你的自定义逻辑节点；
@@ -113,9 +115,9 @@ DataFusion 有一个让其他数据库非常羡慕的架构特质：**它的全�
 
 ### 插槽 4：`ObjectStore` 与装饰器模式（零侵入加缓存）
 
-DataFusion 与底层文件系统的交互全部经由独立的 `object_store` crate（`ObjectStore` Trait），统一屏蔽了本地磁盘（`LocalFileSystem`）、AWS S3、GCP GCS、Azure Blob 和 HTTP。
+DataFusion 与底层文件系统的交互全部经由独立的 `object_store` crate（`ObjectStore` Trait），统一屏蔽了本地磁盘（`LocalFileSystem`）、AWS S3、GCP（谷歌云）GCS、Azure Blob（微软云对象存储）和 HTTP。
 
-这套抽象带来一个在云原生架构中极受青睐的玩法——**装饰器模式（Decorator Pattern）**：你可以在 `AmazonS3` 客户端外层包一层自定义的 `CachedObjectStore`（实现 `ObjectStore` Trait），把 Parquet Footer 元数据和热点字节范围（Byte Range）透明缓存在本地 NVMe SSD 或内存 LRU 中。对于 DataFusion 上层而言完全零感知，却能把 S3 重复查询延迟从 300 ms 压到 10 ms 以内！
+这套抽象带来一个在云原生架构中极受青睐的玩法——**装饰器模式（Decorator Pattern）**：你可以在 `AmazonS3` 客户端外层包一层自定义的 `CachedObjectStore`（实现 `ObjectStore` Trait），把 Parquet Footer 元数据和热点字节范围（Byte Range）透明缓存在本地 NVMe SSD 或内存 LRU（最近最少使用淘汰缓存，Least Recently Used）中。对于 DataFusion 上层而言完全零感知，却能把 S3 重复查询延迟从 300 ms 压到 10 ms 以内！
 
 ---
 
@@ -124,10 +126,10 @@ DataFusion 与底层文件系统的交互全部经由独立的 `object_store` cr
 | 标杆项目 | 产品定位 | 复用了 DataFusion 哪些层？ | 核心扩展机制与架构亮点 |
 | :--- | :--- | :--- | :--- |
 | **Apache DataFusion Comet** | Apache Spark 原生向量化加速器 | **仅物理执行层**（跳过 SQL 前端与逻辑优化） | 将 Spark 物理计划序列化传给 Rust，实现 Spark 兼容语义的 `ScalarUDF`/`AggregateUDF` 与专用 `MemoryPool`，通过 Arrow C Data Interface 零拷贝回传 JVM |
-| **Auron（原 Blaze）** | Spark / Flink 原生加速引擎 | **仅物理执行层** | 将 Spark Shuffle 读写封装为自定义 `ExecutionPlan`，直接复用 DataFusion 向量化算子与外排溢写 |
+| **Auron（原 Blaze）** | Spark / Flink（分布式流批计算引擎）原生加速引擎 | **仅物理执行层** | 将 Spark Shuffle 读写封装为自定义 `ExecutionPlan`，直接复用 DataFusion 向量化算子与外排溢写 |
 | **GreptimeDB** | 云原生分布式时序与分析数据库 | 全栈（逻辑 + 优化 + 物理执行） | 把 **PromQL** 也编译成 DataFusion `LogicalPlan`；通过自定义 `TableProvider`、`OptimizerRule` 和 `ExecutionPlan` 注入分布式 Region 路由与时序区间算子 |
 | **OpenObserve** | 高性能日志/指标/链路可观测平台 | 全栈 | 在 `TableProvider::scan` 中截获下推谓词，先走自研全文倒排索引过滤 Parquet 文件与行，再用 DataFusion 跑复杂聚合与排序 |
-| **Apache Iceberg (`iceberg-rust`)** | 开放湖仓表格式 | 全栈 | 实现 `CatalogProvider` + `TableProvider`，利用 Iceberg Manifest 元数据做 Snapshot 与分区文件级裁剪，再交给 DataFusion 并行读取 Parquet |
+| **Apache Iceberg (`iceberg-rust`)** | 开放湖仓表格式 | 全栈 | 实现 `CatalogProvider` + `TableProvider`，利用 Iceberg Manifest（数据文件清单元数据）做 Snapshot（表历史版本快照）与分区文件级裁剪，再交给 DataFusion 并行读取 Parquet |
 
 看懂这五个案例，就彻底领悟了 DataFusion 的模块化威力：**Comet 可以不要前端只要执行层；GreptimeDB 可以换掉前端塞进 PromQL；OpenObserve 可以把倒排索引塞进存储下推层——各取所需，互不绑架。**
 
@@ -155,7 +157,7 @@ DataFusion 内核专注单机多核，面对数据规模增长，业界演化出
              DataFusion 管单机向量化；同路线还有 Apache Gluten+Velox）
 ```
 
-**分布式落地的隐藏必修课：计划序列化**。只要跨机器分发子计划，就需要把 `LogicalPlan` 或 `ExecutionPlan` 序列化过网：DataFusion 官方提供 **`datafusion-proto`**（Protobuf 格式，支持通过 `LogicalExtensionCodec` / `PhysicalExtensionCodec` 序列化你的自定义算子和 UDF）以及跨引擎开放标准 **Substrait**。另外，若评估 Ballista，务必提前调研其社区活跃度与容错成熟度，结合团队运维能力做取舍。
+**分布式落地的隐藏必修课：计划序列化**。只要跨机器分发子计划，就需要把 `LogicalPlan` 或 `ExecutionPlan` 序列化过网：DataFusion 官方提供 **`datafusion-proto`**（基于 Google 开源二进制序列化格式 Protobuf，支持通过 `LogicalExtensionCodec` / `PhysicalExtensionCodec` 序列化你的自定义算子和 UDF）以及跨引擎开放标准 **Substrait**。另外，若评估 Ballista，务必提前调研其社区活跃度与容错成熟度，结合团队运维能力做取舍。
 
 ### 权衡 2：应对高频版本演进——务必包一层薄适配层（Adapter）
 
@@ -179,7 +181,7 @@ Apache DataFusion 社区极其活跃，几乎每个月都有大版本发布（�
 
 1. **目录与元数据接入（`CatalogProvider` + `SchemaProvider`）**：
    - 将你的租户（Tenant）映射为 `Catalog`，业务数据集映射为 `Schema`，每张日志表映射为一个实现了 `TableProvider` 的结构体；
-   - 在 `SchemaProvider::table(name)` 中接入带 TTL（例如 30 秒）的本地 `moka` / LRU 元数据缓存，防止高并发查询反复请求远程元数据中心。
+   - 在 `SchemaProvider::table(name)` 中接入带 TTL（例如 30 秒）的本地 `moka`（Rust 高并发内存缓存库）/ LRU 元数据缓存，防止高并发查询反复请求远程元数据中心。
 2. **`TableProvider::supports_filters_pushdown` 精准分级**：
    - 时间范围条件（如 `ts >= T1 AND ts < T2`）：返回 `Inexact`（用于按分片目录裁剪）或 `Exact`（如果底层分片内严格按时间过滤）；
    - 倒排索引命中条件（如 `service = 'payment'` 或全文词项检索）：返回 `Inexact`，在扫描阶段先通过倒排位图跳过 98% 无关文件与行块，再交由上层 `FilterExec` 做 100% 精确核验；
@@ -192,7 +194,7 @@ Apache DataFusion 社区极其活跃，几乎每个月都有大版本发布（�
    - 用 `ScalarUDFImpl` 封装高频日志解析函数（正确标记 `Volatility::Immutable`、优先适配 `Utf8View`、对常量模式做一次编译复用）；
    - 在 `AmazonS3` 外层包裹 `CachedObjectStore`，把高频访问的 Parquet Footer 与倒排索引头部缓存到本地 NVMe SSD。
 
-走完这四步，经验量级上往往只需要千行左右的干净 Rust 胶水代码，你的自研存储就能立刻拥有工业级 ANSI SQL、窗口函数、CTE、多核并行与防 OOM 外部溢写能力（注：若自定义 `ExecutionPlan` 还希望接入动态过滤下推，需进一步实现相应的物理过滤下推接收接口）。
+走完这四步，经验量级上往往只需要千行左右的干净 Rust 胶水代码，你的自研存储就能立刻拥有工业级 ANSI SQL（国际通用标准 SQL 规范）、窗口函数、CTE、多核并行与防 OOM 外部溢写能力（注：若自定义 `ExecutionPlan` 还希望接入动态过滤下推，需进一步实现相应的物理过滤下推接收接口）。
 
 ---
 

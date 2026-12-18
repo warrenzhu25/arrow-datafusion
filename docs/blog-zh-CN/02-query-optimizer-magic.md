@@ -13,7 +13,7 @@ SQL 是一门声明式语言——你只负责告诉引擎“我要什么结果�
 现代查询优化器按决策方式分为两大流派：
 
 - **RBO（Rule-Based Optimizer，基于规则的优化器）**：手握几十条“永远成立的数学等价定律”（例如先过滤再连接一定比先连接再过滤处理的行更少、只读 4 列一定比读 50 列快），按规则反复改写逻辑计划树。它不依赖复杂的数据分布直方图，极其稳健、预测性强。
-- **CBO（Cost-Based Optimizer，基于代价的优化器）**：根据表的行数、列直方图、NDV（唯一值基数）和 CPU/IO 代价模型，枚举多种等价执行计划（尤其是多表 Join 顺序和物理算法），估算每种方案的综合成本，挑出理论代价最低的一个。
+- **CBO（Cost-Based Optimizer，基于代价的优化器）**：根据表的行数、列直方图、NDV（Number of Distinct Values，唯一值基数）和 CPU/IO 代价模型，枚举多种等价执行计划（尤其是多表 Join 顺序和物理算法），估算每种方案的综合成本，挑出理论代价最低的一个。
 
 很多工程师以为“CBO 一定比 RBO 高级”，但在云原生数据湖场景下，纯 CBO 面临一个极其现实的痛点：**维护精准统计信息的成本极高，且统计信息极易过期**。当数据以 Parquet 文件形式随时在 S3 上增删时，根本没有传统数据库那种集中维护的精确直方图；一旦基数估算（Cardinality Estimation）偏差一个数量级，激进的 CBO 反而会选出灾难性的执行计划。
 
@@ -34,7 +34,7 @@ SQL 是一门声明式语言——你只负责告诉引擎“我要什么结果�
 
 | 引擎 | 优化器核心架构 | 多表 Join 重排与代价模型 | 自定义规则扩展难度 |
 | :--- | :--- | :--- | :--- |
-| Apache DataFusion | RBO 不动点引擎 + 轻量统计信息 + 独立物理优化器 | 支持基础 `join_reordering` 与基于统计的物理选型，保持架构克制 | 极易：实现 `OptimizerRule` 或 `PhysicalOptimizerRule` 插入管线 |
+| Apache DataFusion | RBO 不动点引擎 + 轻量统计信息 + 独立物理优化器 | 支持基础 `join_reordering` 与基于统计的物理选型，保持架构克制 | 极易：实现 `OptimizerRule` 或 `PhysicalOptimizerRule`（物理优化规则接口）插入管线 |
 | Apache Spark SQL | Catalyst（RBO）+ 可选 CBO（需手动 `ANALYZE TABLE`） | RBO 极成熟；CBO 依赖 Hive Metastore 统计信息 | 较易：支持注入自定义 Catalyst Rule |
 | DuckDB | 规则化多 Pass 优化器 + DPhyp 超图动态规划 | 单机多表 Join 顺序搜索（DPhyp + 贪心回退）极强，针对本地列存深度调优 | 较难：优化器紧耦合在 C++ 内核中 |
 | ClickHouse | 新版 Analyzer + RBO 优化器 | 强项在单宽表 MergeTree 主键索引与稀疏索引裁剪 | 较难：偏向完整单体数据库产品 |
@@ -51,7 +51,7 @@ DataFusion 作为“数据库底座”，面对的数据源千奇百怪（有的
 
 在查询引擎里，优化规则本质上就是“遍历一棵树，找到符合模式的子树，替换成更优的新子树”。如果每条规则都手写几十行递归 `match`，不仅极易漏掉子节点，还会在没有命中改写时制造大量无意义的 `clone`。
 
-DataFusion 在 `datafusion/common` 中抽象了一套统一的 **`TreeNode` Trait**，被引擎里四大核心树结构共同实现：`LogicalPlan`、`Expr`、`Arc<dyn ExecutionPlan>`、`Arc<dyn PhysicalExpr>`。它的核心机制由三个精巧原语构成：
+DataFusion 在 `datafusion/common` 中抽象了一套统一的 **`TreeNode` Trait**，被引擎里四大核心树结构共同实现：`LogicalPlan`、`Expr`、`Arc<dyn ExecutionPlan>`、`Arc<dyn PhysicalExpr>`（物理层直接对 Arrow 数组求值的表达式接口）。它的核心机制由三个精巧原语构成：
 
 1. **所有权驱动的写时共享重写（`Transformed<T>`）**：
    改写方法（`transform_down` 自顶向下、`transform_up` 自底向上、`rewrite`）接管节点的所有权，返回一个包装结构体 `Transformed { data: T, transformed: bool, tnr: TreeNodeRecursion }`。如果某棵子树完全没有命中优化规则（`transformed == false`），框架直接把原节点原样归还，不发生分配；当节点需要修改且其 `Arc` 引用计数唯一时，通过 `Arc::unwrap_or_clone` 原地复用（仅在共享引用时克隆）。
@@ -111,6 +111,8 @@ DataFusion 57 的默认逻辑优化流水线按严格顺序排列了约 27 条�
   OptimizeProjections (放末尾：把前面所有改写后不再需要的列一网打尽!)
 ```
 
+> **图注（首次出现术语速览）**：`Equijoin`（等值连接，如 `a.id = b.id`）；`LateralJoin`（横向关联连接，允许右表子查询引用左表当前行）；`CSE`（Common Subexpression Elimination，公共子表达式消除，下文详述）。
+
 每条优化规则本身都是严格保语义的，规则顺序影响的是**收敛速度与有限轮次（`max_passes = 3`）内的最终计划质量**，而非正确性：
 - **为什么把 `EliminateOuterJoin` 放在 `PushDownFilter` 之前？** 假设 SQL 是 `SELECT * FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE u.tier = 'VIP'`。对于左外连接，未匹配行的 `u.tier` 一定是 `NULL`，而 `NULL = 'VIP'` 为假，所以未匹配行最终都会被 `WHERE` 扔掉——这意味着该 `LEFT JOIN` 在数学上等价于 `INNER JOIN`。先降级成 `INNER JOIN`，同一轮里的 `PushDownFilter` 就能直接把 `u.tier = 'VIP'` 推到右表扫描层，不必等到下一轮迭代。
 - **为什么把 `PushDownLimit` 放在 `PushDownFilter` 之前？** 因为 `Filter` 不能越过 `Limit` 下推，先让 `PushDownLimit` 把能下沉的 `Limit` 归位，可以减少无谓的迭代轮次。
@@ -136,14 +138,14 @@ DataFusion 57 的默认逻辑优化流水线按严格顺序排列了约 27 条�
 5. **`DecorrelatePredicateSubquery` & `ScalarSubqueryToJoin`（子查询去相关）**
    - 相关子查询如果按嵌套循环执行，复杂度是灾难性的 O(M × N)。去相关规则识别第 01 章标记的 `OuterReferenceColumn`，把子查询拉平为向量化集合连接：
      - `EXISTS` / `IN` → `LeftSemi Join`
-     - `NOT EXISTS` / `NOT IN` → `LeftAnti Join`（针对 `NOT IN` 棘手的 SQL 三值 NULL 语义——只要子查询结果里含一个 `NULL`，`x NOT IN (...)` 恒不为真——配合 `HashJoinExec` 的 NULL-aware 机制精确处理）
+     - `NOT EXISTS` / `NOT IN` → `LeftAnti Join`（左反连接，仅保留左表中在右表无匹配的行；针对 `NOT IN` 棘手的 SQL 三值 NULL 语义——只要子查询结果里含一个 `NULL`，`x NOT IN (...)` 恒不为真——配合 `HashJoinExec` 的 NULL-aware 机制精确处理）
      - 标量子查询（如 `SELECT (SELECT MAX(x) FROM b WHERE b.id = a.id) FROM a`）→ 按关联键聚合后转为 `Left Join`。
 6. **`SingleDistinctToGroupBy`（单列 `COUNT(DISTINCT)` 改写）**
    - 我们的实战 SQL 里有一项 `COUNT(DISTINCT o.order_id)`。如果直接跑单层分组聚合，必须在内存里为每个 `region` 维护一个巨大的 `HashSet<order_id>`，且无法有效做两阶段局部压缩。
    - `SingleDistinctToGroupBy` 会把它巧妙改写成**两层 `Aggregate`**：
      - 内层先按 `(u.region, o.order_id)` 做分组去重（同时顺带算出部分 `SUM`）；
      - 外层再按 `u.region` 对去重后的行直接做普通 `COUNT(o.order_id)`！
-   - 这样一来，昂贵的去重工作就可以通过两阶段 `Partial → FinalPartitioned` 在 16 个 CPU 核心上完全并行化，还能享受溢写落盘保护！
+   - 这样一来，昂贵的去重工作就可以通过两阶段 `Partial → FinalPartitioned`（先各分区局部预聚合，再按分组键重分区汇总最终结果）在 16 个 CPU 核心上完全并行化，还能享受溢写落盘保护！
 
 ---
 
@@ -151,7 +153,7 @@ DataFusion 57 的默认逻辑优化流水线按严格顺序排列了约 27 条�
 
 逻辑优化器把过滤条件下推到 `TableScan` 后，接力棒交给了底层数据源扫描器（`DataSourceExec` + `ParquetSource`）。
 
-一个 Parquet 文件并不是一整块铁板，而是按层级切分的：**文件（File） → 行组（Row Group，通常几十万到 100 万行） → 列块（Column Chunk） → 数据页（Data Page，默认约 20,000 行或 1 MB）**。文件末尾的 Footer 记录了每个 Row Group 的 `min`、`max`、`null_count` 以及指向文件主体中 **Page Index（ColumnIndex/OffsetIndex）** 和可选 **Bloom Filter** 的字节偏移。
+一个 Parquet 文件并不是一整块铁板，而是按层级切分的：**文件（File） → 行组（Row Group，通常几十万到 100 万行） → 列块（Column Chunk） → 数据页（Data Page，默认约 20,000 行或 1 MB）**。文件末尾的 Footer（元数据尾区）记录了每个 Row Group 的 `min`、`max`、`null_count` 以及指向文件主体中 **Page Index（ColumnIndex/OffsetIndex）** 和可选 **Bloom Filter**（布隆过滤器，一种极省内存的概率型数据结构，可快速判定某值“一定不存在”以跳过整个数据块）的字节偏移。
 
 DataFusion 的 `ParquetOpener` 与 `ParquetAccessPlan` 沿着**五级漏斗**层层拦截无效数据：
 
@@ -169,6 +171,8 @@ DataFusion 的 `ParquetOpener` 与 `ParquetAccessPlan` 沿着**五级漏斗**层
    ▼ [第 5 级] 行级过滤与延迟物化 (RowFilter / pushdown_filters)
       先只解码过滤列算出布尔掩码，再按掩码只解码命中行的其他投影列！
 ```
+
+> **图注（首次出现术语速览）**：`Hive 分区`（按目录路径如 `order_date=2026-01-01/` 组织的分区布局）；`RowSelection`（记录哪些行需解码、哪些行需跳过的行选择掩码）；`Range GET`（仅拉取对象存储特定字节区间的 HTTP 请求）。
 
 ### 核心引擎：`PruningPredicate` 如何把任意 SQL 谓词变成向量化区间公式？
 
@@ -268,7 +272,7 @@ Limit: fetch=10
 2. **类型不匹配触发隐式 `Cast` 包裹列本身**
    - 如果 `user_id` 在 Parquet 里是 `Utf8View`，你却写了 `WHERE user_id = 42891`（整数），`TypeCoercion` 可能会生成 `CAST(user_id AS Int64) = 42891`，同样可能干扰部分统计信息或布隆过滤器下推。始终保证字面量类型与列类型一致。
 3. **复杂多表（6 表以上）星型/雪花型 Join**
-   - 虽然 DataFusion 57 已提供 `optimizer.join_reordering = true`，但在缺乏精确多列直方图的湖仓场景下，多表连接顺序仍高度依赖文件统计信息。如果某张表是无统计信息的外部数据源，务必在 SQL 中把过滤最狠的事实表与小维表合理组织，并通过 `EXPLAIN` 确认最终物理计划的 Build/Probe 方向。
+   - 虽然 DataFusion 57 已提供 `optimizer.join_reordering = true`，但在缺乏精确多列直方图的湖仓场景下，多表连接顺序仍高度依赖文件统计信息。如果某张表是无统计信息的外部数据源，务必在 SQL 中把过滤最狠的事实表与小维表合理组织，并通过 `EXPLAIN` 确认最终物理计划的 Build（构建哈希表侧）/Probe（流式扫描探测侧）方向。
 4. **机器生成超巨型 SQL 的优化耗时**
    - 当 SQL 包含上千个 `CASE WHEN` 或几十层 `UNION` 时，多轮规则迭代可能消耗数百毫秒。此时可针对该会话调低 `optimizer.max_passes`（如设为 `1` 或 `2`），或通过 `EXPLAIN VERBOSE` 定位耗时最长的单条规则。
 

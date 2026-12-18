@@ -39,7 +39,7 @@
 
 ### 3. 为什么必须内置 `MemoryPool` 与外部溢写（Spill）？
 
-操作系统不会温柔地提醒你的查询“内存还剩 5% 请慢点算”。一旦进程实际占用触碰容器 cgroup 内存上限，Linux OOM Killer 会直接发出 `SIGKILL` 把整个数据库服务进程瞬间杀死，正在运行的几十个其他租户查询全军覆没。
+操作系统不会温柔地提醒你的查询“内存还剩 5% 请慢点算”。一旦进程实际占用触碰容器 cgroup（Linux 控制组，用于限制容器 CPU/内存上限的内核机制）内存上限，Linux OOM Killer（内存耗尽内核杀手）会直接发出 `SIGKILL`（不可拦截的强制终止信号）把整个数据库服务进程瞬间杀死，正在运行的几十个其他租户查询全军覆没。
 
 现代嵌入式引擎必须内置一套 **协作式内存账本**（`MemoryPool`）和**外存溢写机制（Out-of-Core Spill）**：算子在申请大块状态内存前先向账本记账；配额触顶时，可溢写算子主动把当前内存里的中间状态序列化成临时磁盘文件、释放内存继续算，最后再流式多路归并输出。
 
@@ -49,9 +49,9 @@
 
 | 引擎 | 核心 Join 与聚合数据结构 | 内存管控与 Spill（落盘）体系 | 架构取舍 |
 | :--- | :--- | :--- | :--- |
-| Apache DataFusion | 扁平链式 `JoinHashMapU32/U64` + 向量化 `GroupsAccumulator` + 动态过滤 | 统一 `MemoryPool`（支持 `FairSpillPool`）+ Sort / Grouped Agg / SMJ Arrow IPC 落盘（HashJoin Build 端不可溢写） | 强调多租户确定性内存天花板与插件化扩展 |
-| DuckDB | 极致调优的向量化哈希表 + 统一 Buffer Manager | 深度集成 Buffer Pool，超内存自动换出到临时文件，单机超内存极稳 | 深度绑定内部列存格式，不易拆出独立内存策略 |
-| Apache Spark SQL | Broadcast / Shuffle Hash / Sort-Merge Join 自动切换 | Tungsten 堆外统一内存管理器 + 成熟外排落盘 | 面向分布式大内存集群，单机精细控存不如 Rust |
+| Apache DataFusion | 扁平链式 `JoinHashMapU32/U64` + 向量化 `GroupsAccumulator` + 动态过滤 | 统一 `MemoryPool`（支持 `FairSpillPool`）+ Sort / Grouped Agg / SMJ（排序归并连接）Arrow IPC（Arrow 进程间/落盘零反序列化二进制格式）落盘（HashJoin Build 端不可溢写） | 强调多租户确定性内存天花板与插件化扩展 |
+| DuckDB | 极致调优的向量化哈希表 + 统一 Buffer Manager（缓冲池管理器） | 深度集成 Buffer Pool，超内存自动换出到临时文件，单机超内存极稳 | 深度绑定内部列存格式，不易拆出独立内存策略 |
+| Apache Spark SQL | Broadcast / Shuffle Hash / Sort-Merge Join 自动切换 | Tungsten（Spark 堆外内存与代码生成引擎）统一内存管理器 + 成熟外排落盘 | 面向分布式大内存集群，单机精细控存不如 Rust |
 | ClickHouse | 两级哈希表（Two-Level Hash Table）与外部聚合 | 支持按查询配置 `max_bytes_before_external_group_by` / `sort` 阈值落盘 | 默认追求极限内存吞吐，需手动调参防单查询打爆 |
 
 ---
@@ -71,7 +71,7 @@
 
 如果在 1000 万行 Build 端上用 Rust 标准库 `HashMap<Key, Vec<usize>>`，每个不同 Key 都要在堆上单独分配一个 `Vec`，会产生上千万次碎片化堆分配和指针跳跃，CPU 缓存命中率惨不忍睹。
 
-DataFusion 设计了极度紧凑的 **`JoinHashMapU32`**（40 亿行以内，超大规模自动用 `JoinHashMapU64`），采用 **开放寻址 SIMD 哈希表 + 扁平链式数组** 结构：
+DataFusion 设计了极度紧凑的 **`JoinHashMapU32`**（40 亿行以内，超大规模自动用 `JoinHashMapU64`），基于 `hashbrown`（基于 Google SwissTable 算法的高性能开放寻址哈希表）与扁平链式数组构建：
 
 ```text
   JoinHashMapU32 内存布局（零碎片堆分配）：
@@ -182,19 +182,19 @@ DataFusion 将两阶段流清晰拆分为两个专用状态机，各怀绝技：
    - 如果全部输入在内存里就攒完了，且总字节数小于 `sort_in_place_threshold_bytes`（默认 **1 MiB**），直接合并成一个大 `RecordBatch` 原地排序输出；否则对每个批次分别排好序再用败者树归并。
    - **防死锁核心设计：`merge_reservation`（默认 `sort_spill_reservation_bytes = 10 MiB`）**：
      试想一个致命陷阱：如果排序算子把 100% 的内存配额全用来存 `in_mem_batches`，当内存满触发溢写时，排序归并算法本身也需要几 MB 临时工作区内存——此时向 `MemoryPool` 申请归并内存会再次失败，直接死锁报错！
-     `ExternalSorter` 在启动之初就提前预留了一块独立的 `merge_reservation`（默认 10 MiB）作为**救生安全垫**。一旦 `in_mem_batches` 触发内存上限，它立刻释放 `merge_reservation` 交给排序归并流程，把内存里的全部批次排成一个有序流，按 `max_spill_file_size_bytes`（默认 **128 MiB**）切分写成 Arrow IPC 临时文件（`spill_compression` 可选 `uncompressed` / `lz4_frame` / `zstd`），然后清空 `in_mem_batches` 归还配额并重新预留 `merge_reservation` 继续接数据。全部输入结束后，若临时文件过多，还会自动启动**多级归并（`multi_level_merge`）**，防止同时打开数百个文件句柄撑爆内存！
+     `ExternalSorter` 在启动之初就提前预留了一块独立的 `merge_reservation`（默认 10 MiB）作为**救生安全垫**。一旦 `in_mem_batches` 触发内存上限，它立刻释放 `merge_reservation` 交给排序归并流程，把内存里的全部批次排成一个有序流，按 `max_spill_file_size_bytes`（默认 **128 MiB**）切分写成 Arrow IPC 临时文件（`spill_compression` 可选 `uncompressed` 不压缩、`lz4_frame` 极速压缩或 `zstd` 高压缩比算法），然后清空 `in_mem_batches` 归还配额并重新预留 `merge_reservation` 继续接数据。全部输入结束后，若临时文件过多，还会自动启动**多级归并（`multi_level_merge`）**，防止同时打开数百个文件句柄撑爆内存！
 
 ---
 
 ### 子系统 4：`MemoryPool`、`MemoryReservation` 与 `FairSpillPool` 公平算法
 
-首先必须建立一个核心认知：**DataFusion 的 `MemoryPool` 不是替换系统的 `malloc`/`jemalloc`，而是一套轻量级的“协作式内存记账（Cooperative Accounting）”框架**。
+首先必须建立一个核心认知：**DataFusion 的 `MemoryPool` 不是替换系统的 `malloc`/`jemalloc`（通用操作系统堆内存分配器），而是一套轻量级的“协作式内存记账（Cooperative Accounting）”框架**。
 
 每个重型算子（如每个分区的 `ExternalSorter`、`FinalHashAggregateStream`、`HashJoinExec`）通过 `MemoryConsumer::new(name).with_can_spill(true/false)` 向 `MemoryPool` 注册，换取一个 **`MemoryReservation`** 凭证：
 
 - 申请大内存前调用 `reservation.try_grow(bytes)`；超限时返回 `Err(DataFusionError::ResourcesExhausted)` 且不修改已用计数；
 - 释放内存时调用 `reservation.shrink(bytes)`；
-- 依托 Rust 的 **RAII（`Drop` Trait）**：无论算子是正常跑完、遇到 `LIMIT` 提前取消，还是中途报错（在默认的 `panic = unwind` 模式下包括 panic 栈展开），只要流对象离开作用域，`MemoryReservation::drop` 保证 100% 归还全部预留额度，杜绝内存账本泄漏。
+- 依托 Rust 的 **RAII（资源获取即初始化，依靠 `Drop` Trait 在对象离开作用域时自动清理）**：无论算子是正常跑完、遇到 `LIMIT` 提前取消，还是中途报错（在默认的 `panic = unwind` 模式下包括 panic 栈展开），只要流对象离开作用域，`MemoryReservation::drop` 保证 100% 归还全部预留额度，杜绝内存账本泄漏。
 
 ```text
   上游 RecordBatch 涌入（Sort / FinalAgg / HashJoin）
@@ -223,8 +223,8 @@ DataFusion 将两阶段流清晰拆分为两个专用状态机，各怀绝技：
 DataFusion 内置三种核心池（外加统计 Top 消费者的监控包装器 `TrackConsumersPool`）：
 
 1. **`UnboundedMemoryPool`（默认）**：不限制内存，仅适合开发测试或外部已有绝对充足内存的环境。
-2. **`GreedyMemoryPool`（贪婪池）**：底层仅靠一个无锁 `AtomicUsize` 实现先到先得。性能极高，但存在致命的**多并发饿死陷阱**：假设 4 GB 内存池里同时跑着 4 个并行排序分区，分区 0 抢先读得快，一口气吃掉 3.9 GB；分区 1、2、3 刚启动连 10 MiB 的 `merge_reservation` 都抢不到，立刻直接报错 `ResourcesExhausted` 失败！
-3. **`FairSpillPool`（公平溢写池，生产强烈推荐）**：内部通过 `Mutex` 维护状态，将消费者严格分为 **不可溢写**（`unspillable`）和 **可溢写**（`spillable`）两类：
+2. **`GreedyMemoryPool`（贪婪池）**：底层仅靠一个无锁 `AtomicUsize`（多线程原子整数计数器）实现先到先得。性能极高，但存在致命的**多并发饿死陷阱**：假设 4 GB 内存池里同时跑着 4 个并行排序分区，分区 0 抢先读得快，一口气吃掉 3.9 GB；分区 1、2、3 刚启动连 10 MiB 的 `merge_reservation` 都抢不到，立刻直接报错 `ResourcesExhausted` 失败！
+3. **`FairSpillPool`（公平溢写池，生产强烈推荐）**：内部通过 `Mutex`（互斥锁，保证多线程安全更新共享状态）维护状态，将消费者严格分为 **不可溢写**（`unspillable`）和 **可溢写**（`spillable`）两类：
    - 不可溢写消费者先到先得（注意：若不可溢写消费者如巨大 HashJoin 吃光池子，依然可能挤压可溢写消费者）；
    - 可溢写消费者严格按当前活跃人数均分剩余可用内存，核心公式为：
 
@@ -242,7 +242,7 @@ DataFusion 内置三种核心池（外加统计 Top 消费者的监控包装器 
 ## 四、适用边界与工程避坑要点
 
 1. **Spill 是“安全气囊”，不是“涡轮增压器”**：
-   一旦触发磁盘溢写，吞吐会立刻受限于本地盘顺序读写带宽（通常比纯内存慢 **3×–10×**）。虽然 Arrow IPC 格式几乎零编解码开销，但生产容器务必为 `DiskManager` 的临时目录挂载高速本地 NVMe/SSD（而非慢速网络盘或容量极小的默认 `/tmp` tmpfs）。
+   一旦触发磁盘溢写，吞吐会立刻受限于本地盘顺序读写带宽（通常比纯内存慢 **3×–10×**）。虽然 Arrow IPC 格式几乎零编解码开销，但生产容器务必为 `DiskManager` 的临时目录挂载高速本地 NVMe（高速 PCIe 固态硬盘）/SSD，而非慢速网络盘或容量极小、会直接消耗容器内存的默认 `/tmp` tmpfs（基于内存的临时文件系统）。
 2. **极端数据倾斜（Data Skew）依然是单机多核的硬伤**：
    在 `Partitioned` 模式下，如果 80% 的订单都是异常默认值 `user_id = 0`，哈希重分区会把这 80% 的数据全部灌进同一个分区，导致 15 个核空闲、1 个核疯狂 Spill。解决极端业务倾斜通常需要在数据建模层清洗异常值，或在 SQL 中采用“过滤异常键分开算 + `UNION ALL`”的改写策略。
 3. **非等值 Join（Range Join）的 O(M × N) 平方级增长**：

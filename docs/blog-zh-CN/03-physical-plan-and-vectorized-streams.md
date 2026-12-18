@@ -29,7 +29,7 @@
 
 这背后是一道经典的 **CPU 缓存容量经验权衡**：
 
-- 现代服务器 CPU 每个核心独享的 **L1d 缓存**通常为 **32–48 KiB**，**L2 缓存**主流为 **512 KiB–2 MiB**。
+- 现代服务器 CPU 每个核心独享的 **L1d 缓存**（一级数据缓存，Level-1 Data Cache）通常为 **32–48 KiB**，**L2 缓存**主流为 **512 KiB–2 MiB**。
 - 当 `batch_size = 8192`（经大量基准测试调优的经验默认值）时：
   - 一列 `Int32`（4 字节）占 **32 KiB**，接近 L1d 缓存量级；
   - 一列 `Int64` / `Float64`（8 字节）占 **64 KiB**，即使算子同时操作 4–6 个定长数值列（256–384 KiB），也稳稳待在高速 L2 缓存里（访问延迟仅 ~4 ns），无需反复访问慢 20 倍的主内存（~80–100 ns）。注：变长字符串或大 JSON 宽表不适用此数值估算，第 06 章会专门给出调低 `batch_size` 的公式。
@@ -42,18 +42,18 @@
 ### 3. Pull（拉取）模型 vs Push（推送）模型
 
 - **Pull 模型（DataFusion 采用）**：下游需要数据时才向上游调用 `poll_next()`。最大优点是 **天然背压**（Backpressure）与**零浪费提前终止**——遇到 `LIMIT 10`，下游攒够 10 行直接丢弃（Drop）上游流，整个上游计算链和正在进行的 S3 网络读取会立刻取消停工。
-- **Push 模型（DuckDB 采用）**：上游把数据块（Morsel）主动推给下游流水线。最大优点是在纯本地内存/SSD 场景下更容易做动态任务窃取（Work Stealing）应对数据倾斜，但实现跨异步网络 I/O 的背压与 `LIMIT` 协同取消会更复杂。
+- **Push 模型（DuckDB 采用）**：上游把数据块（Morsel）主动推给下游流水线。最大优点是在纯本地内存/SSD（固态硬盘）场景下更容易做动态任务窃取（Work Stealing）应对数据倾斜，但实现跨异步网络 I/O 的背压与 `LIMIT` 协同取消会更复杂。
 
 ---
 
 ## 二、物理执行模型竞品深度对比
 
-| 引擎 | 执行模型 | 数据传输单位 | 并发调度方式 | 是否使用 JIT Codegen |
+| 引擎 | 执行模型 | 数据传输单位 | 并发调度方式 | 是否使用 JIT Codegen（即时代码生成） |
 | :--- | :--- | :--- | :--- | :--- |
 | Apache DataFusion | Pull-based 异步向量化流 | Arrow `RecordBatch`（默认 8192 行） | Rust Tokio 多线程工作窃取运行时 | 否（依靠 Rust 泛型特化 + Arrow SIMD 内核） |
 | DuckDB | Push-based 向量化流水线 | `DataChunk`（2048 行） | 自研 Morsel-Driven 线程池 | 否（C++ 模板向量化执行） |
-| Apache Spark SQL | Whole-Stage Codegen + Volcano | `UnsafeRow`（逐行堆外字节） | JVM 线程池 + 跨节点 Shuffle | 是（Janino 运行时生成 Java 字节码） |
-| ClickHouse | 异步有向图（Pipeline Processors） | `Block` / `Chunk`（列式） | 自研线程池调度器 | 可选（对部分热点表达式启用 LLVM JIT） |
+| Apache Spark SQL | Whole-Stage Codegen + Volcano | `UnsafeRow`（逐行堆外字节） | JVM 线程池 + 跨节点 Shuffle | 是（借 Janino 运行时动态生成 Java 字节码） |
+| ClickHouse | 异步有向图（Pipeline Processors） | `Block` / `Chunk`（列式） | 自研线程池调度器 | 可选（对部分热点表达式启用 LLVM 编译器 JIT） |
 
 为什么 DataFusion 刻意**不做运行时 JIT Codegen**（不像 Spark 生成字节码或部分数据库生成 LLVM IR）？
 因为在工程实践中，JIT 编译有三大代价：短查询的编译延迟（几十毫秒起步，往往比查询本身还长）、极高的维护与调试复杂度，以及跨架构（x86/ARM）稳定性风险。事实证明，借助 Rust 的零开销编译期单态化、Apache Arrow 的手写 SIMD 内核以及 8192 行 L2 缓存友好批处理，纯向量化解释执行在绝大多数分析查询上已经能追平甚至超越 JIT 引擎，同时保持毫秒级冷启动！
@@ -70,9 +70,9 @@
 - `LogicalPlan::Filter` → `FilterExec`；
 - `LogicalPlan::Projection` → `ProjectionExec`；
 - `LogicalPlan::Aggregate` → 默认直接生成**两阶段聚合**：底层 `AggregateExec(Partial)` + 顶层 `AggregateExec(FinalPartitioned)`（若物理优化后两者之间没有插入 Exchange 算子，再由 `CombinePartialFinalAggregate` 合并为单阶段 `Single` / `SinglePartitioned`）；
-- `LogicalPlan::Join` → 等值连接默认生成 `HashJoinExec`（初始模式设为 `PartitionMode::Auto`，留给物理优化器拍板；若配置 `prefer_hash_join = false` 则生成 `SortMergeJoinExec`），笛卡尔积生成 `CrossJoinExec`，纯非等值连接生成 `NestedLoopJoinExec`（特定范围连接可启用 `PiecewiseMergeJoinExec`）；
+- `LogicalPlan::Join` → 等值连接默认生成 `HashJoinExec`（初始模式设为 `PartitionMode::Auto`，留给物理优化器拍板；若配置 `prefer_hash_join = false` 则生成 `SortMergeJoinExec` 排序归并连接），笛卡尔积生成 `CrossJoinExec`，纯非等值连接生成 `NestedLoopJoinExec`（嵌套循环连接，特定范围连接可启用 `PiecewiseMergeJoinExec` 分段归并范围连接）；
 - `LogicalPlan::Sort` → `SortExec`；
-- `LogicalPlan::Extension` → 遍历注册的 `ExtensionPlanner`，交给第三方自定义物理算子。
+- `LogicalPlan::Extension` → 遍历注册的 `ExtensionPlanner`（自定义物理算子翻译扩展接口），交给第三方自定义物理算子。
 
 ### 2. `ExecutionPlan` Trait：静态蓝图 vs 动态流实例
 
@@ -231,12 +231,12 @@ CoalescePartitionsExec (N → 1)      │
 
 ### 生产必须警惕的头号陷阱：Tokio 异步运行时混用与线程饿死
 
-这是把 DataFusion 嵌入线上 Rust 服务（如 Axum/Tonic HTTP/gRPC 微服务）时**最容易踩中的致命生产事故**：
+这是把 DataFusion 嵌入线上 Rust 服务（如 Axum/Tonic 等异步 HTTP/gRPC 微服务框架）时**最容易踩中的致命生产事故**：
 
 Tokio 的默认多线程运行时是按**I/O 密集型短轮询**设计的——它假设每个异步任务的 `poll()` 只需几微秒就会返回 `Pending` 或 `Ready`。但 DataFusion 里的一个向量化计算批次（如对 8192 行做复杂正则匹配、或建一个千万行哈希表），单次 `poll_next()` 可能会连续占用 CPU 线程 **数毫秒甚至数十毫秒**！
 
 如果你直接把 DataFusion 查询丢进处理业务 HTTP/gRPC 心跳和健康检查的**同一个 Tokio Runtime**，几条并发重查询瞬间就能占满全部 Tokio Worker 线程，导致：
-- 业务接口响应超时、Kubernetes Liveness Probe 心跳失败被误杀重启；
+- 业务接口响应超时、Kubernetes Liveness Probe（容器存活健康检查探针）心跳失败被误杀重启；
 - 更隐蔽的是**死锁/饥饿风险**：负责从 S3 读取网络包的 I/O 回调迟迟抢不到线程，反过来把正在等数据的查询也卡死。
 
 **工业界标准解法（InfluxDB 3 / GreptimeDB 最佳实践）**：

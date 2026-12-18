@@ -8,11 +8,11 @@
 
 ## 一、生产容量与并行度算账公式
 
-在容器化（Kubernetes）多租户环境里，绝不能直接使用 DataFusion 的全部默认配置（默认 `UnboundedMemoryPool` + 按宿主机核数设 `target_partitions`），否则上线第一周大概率就会遭遇容器 OOM Kill 或 CPU 限流抖动。请按以下四条公式做精确容量规划：
+在容器化（Kubernetes，主流开源容器编排平台）多租户环境里，绝不能直接使用 DataFusion 的全部默认配置（默认 `UnboundedMemoryPool` + 按宿主机核数设 `target_partitions`），否则上线第一周大概率就会遭遇容器 OOM Kill 或 CPU 限流抖动。请按以下四条公式做精确容量规划：
 
 ### 1. 并行度公式：`target_partitions`
 
-`execution.target_partitions` 默认调用 `std::thread::available_parallelism()`。在 Linux 容器上，当 Pod 显式设置了 `limits.cpu` 时，它会读取 cgroup CPU 配额（小数向下取整、最小为 1）；但很多生产 Pod 只配了 `requests.cpu` 没配 `limits.cpu`（或 cgroup 配额不可读），此时它会退化为读取**宿主机全部逻辑核数**（如 64 核）！如果一个实际只分到 4 核的 Pod 开了 64 个分区，不仅线程上下文切换严重，更致命的是会把 `FairSpillPool` 的内存切成 64 份碎渣，导致频繁溢写甚至直接报错。
+`execution.target_partitions` 默认调用 `std::thread::available_parallelism()`。在 Linux 容器上，当 Pod（Kubernetes 容器最小调度单元）显式设置了 `limits.cpu` 时，它会读取 cgroup CPU 配额（小数向下取整、最小为 1）；但很多生产 Pod 只配了 `requests.cpu` 没配 `limits.cpu`（或 cgroup 配额不可读），此时它会退化为读取**宿主机全部逻辑核数**（如 64 核）！如果一个实际只分到 4 核的 Pod 开了 64 个分区，不仅线程上下文切换严重，更致命的是会把 `FairSpillPool` 的内存切成 64 份碎渣，导致频繁溢写甚至直接报错。
 
 推荐公式（设容器实际可用 CPU 核数为 `C_pod`，单节点典型并发重查询数为 `Q_conc`）：
 
@@ -54,13 +54,13 @@ MemoryPool 上限 = 容器内存限制 (RAM_pod) × 0.65（保守 0.60，宽裕 
 - 给 `FairSpillPool` 分配 **20 GiB**（预留 12 GiB 给 Parquet 解码、网络缓冲、OS 与碎片）；
 - 扣除 30% 给不可溢写算子后，可溢写盘子约 **14 GiB**；若 `target_partitions = 8`，单查询单排序算子每个分区可稳稳分得 `14 GiB ÷ 8 = 1.75 GiB`（远超 `10 MiB` 安全垫）；即使 4 条大查询并发，每个分区仍有 **~448 MiB**，运行稳健。
 
-### 4. 溢写磁盘（Spill Disk）IOPS 与容量规划
+### 4. 溢写磁盘（Spill Disk）IOPS（每秒磁盘读写次数）与容量规划
 
-- **避开 `/tmp` 容量与内存盘陷阱**：在 Kubernetes 中，默认的 `/tmp` 往往落在容器的 overlay 文件系统上，大量溢写极易触发节点 `ephemeral-storage` 驱逐；若误挂载了 `emptyDir.medium: Memory`（即 `tmpfs` 内存盘），更是等于“从内存溢写回内存”，瞬间触发 OOM Kill！务必通过 `DiskManagerBuilder::default().with_mode(DiskManagerMode::Directories(vec![...])).with_max_temp_directory_size(...)`（或 `RuntimeEnvBuilder::with_temp_file_path`）将临时目录指向独立的**本地 NVMe/SSD 卷**（注：`DiskManager` 默认已有 100 GB 的临时目录上限，超限会直接报错终止查询）。
+- **避开 `/tmp` 容量与内存盘陷阱**：在 Kubernetes 中，默认的 `/tmp` 往往落在容器的 overlay 文件系统（`overlayfs`，容器联合分层文件系统）上，大量溢写极易触发节点 `ephemeral-storage`（容器临时存储配额）驱逐；若误挂载了 `emptyDir.medium: Memory`（即 `tmpfs` 内存盘），更是等于“从内存溢写回内存”，瞬间触发 OOM Kill！务必通过 `DiskManagerBuilder::default().with_mode(DiskManagerMode::Directories(vec![...])).with_max_temp_directory_size(...)`（或 `RuntimeEnvBuilder::with_temp_file_path`）将临时目录指向独立的**本地 NVMe/SSD 卷**（注：`DiskManager` 默认已有 100 GB 的临时目录上限，超限会直接报错终止查询）。
 - **容量公式**：本地溢写盘可用空间 ≥ **最大单次外排/聚合数据体积 × 2.5**（预留多级归并期间新旧临时文件短暂共存的空间）。
 - **压缩选择（`execution.spill_compression`）**：
   - 高速本地 NVMe SSD（带宽 ≥ 2 GB/s）：保持默认 **`uncompressed`**，把 CPU 全部留给计算；
-  - 云盘（如 AWS gp3 / GCP pd-ssd，带宽 250–500 MB/s）：设为 **`lz4_frame`**，用极低 CPU 代价换取 2×–3× 磁盘吞吐提升与空间缩减；
+  - 通用云盘（如 AWS gp3 / GCP pd-ssd，带宽 250–500 MB/s）：设为 **`lz4_frame`**，用极低 CPU 代价换取 2×–3× 磁盘吞吐提升与空间缩减；
   - 磁盘空间极度紧张时：设为 **`zstd`**。
 
 ---
@@ -81,7 +81,7 @@ MemoryPool 上限 = 容器内存限制 (RAM_pod) × 0.65（保守 0.60，宽裕 
 | `execution.parquet.pruning` | `true` | Row Group Min/Max 统计裁剪；务必保持 `true` |
 | `execution.parquet.enable_page_index` | `true` | Data Page 页级裁剪；务必保持 `true` |
 | `execution.parquet.bloom_filter_on_read` | `true` | 读取时使用布隆过滤器裁剪；高基数等值查询救星，保持 `true` |
-| `execution.parquet.metadata_size_hint` | `512 KiB` | 单次读取 Parquet Footer 的预取字节数；超宽表（数百列）Footer 常超过 512 KiB，可调至 `1–4 MiB` 把 2 次 S3 RTT 压成 1 次 |
+| `execution.parquet.metadata_size_hint` | `512 KiB` | 单次读取 Parquet Footer 的预取字节数；超宽表（数百列）Footer 常超过 512 KiB，可调至 `1–4 MiB` 把 2 次 S3 RTT（网络往返时延）压成 1 次 |
 | `execution.parquet.pushdown_filters` | **`false`** | **行级延迟物化过滤**；宽表 + 高选择性过滤（命中率 < 10%）时开启 `true` 可提速数倍；低选择性查询开启反慢 |
 | `execution.parquet.reorder_filters` | **`false`** | 仅在 `pushdown_filters=true` 时生效；基于静态启发式（所需列体积、是否可用 Page Index 等）重排多个过滤条件，开启行级过滤时建议同步设 `true` |
 | `optimizer.hash_join_single_partition_threshold` | `4 MiB`（及 `131,072` 行） | `CollectLeft` 广播建表阈值；内存充裕且希望减少大表 Shuffle 时可适度调大至 `16–64 MiB` |
@@ -119,7 +119,7 @@ SortPreservingMergeExec: [net_revenue DESC], fetch=10,
                        page_index_rows_pruned=125M/143.5M]
 ```
 
-读这份报告必须盯紧五个黄金指标（注：默认汇总所有分区指标，排查单分区数据倾斜需运行 **`EXPLAIN ANALYZE VERBOSE`** 或配置 `datafusion.explain.analyze_level`；线上服务不可对每条查询跑 `EXPLAIN`，应通过 `ExecutionPlan::metrics()` 与 `DisplayableExecutionPlan::with_metrics` 编程式上报到 Prometheus/OpenTelemetry）：
+读这份报告必须盯紧五个黄金指标（注：默认汇总所有分区指标，排查单分区数据倾斜需运行 **`EXPLAIN ANALYZE VERBOSE`** 或配置 `datafusion.explain.analyze_level`；线上服务不可对每条查询跑 `EXPLAIN`，应通过 `ExecutionPlan::metrics()` 与 `DisplayableExecutionPlan::with_metrics` 编程式上报到 Prometheus/OpenTelemetry 等监控可观测系统）：
 
 1. **`elapsed_compute` 是所有分区累计 CPU 时间，不是挂钟耗时（Wall Clock）！**
    上面 `DataSourceExec` 的 `elapsed_compute=1.2s` 跑在 16 个核上，实际挂钟时间可能只有 `~85 ms`！如果某个算子的 `elapsed_compute` 很大但挂钟时间也很长，通过 `EXPLAIN ANALYZE VERBOSE` 检查各分区方差就能揪出**数据倾斜**。
@@ -158,7 +158,7 @@ SortPreservingMergeExec: [net_revenue DESC], fetch=10,
 - **根治方案**：彻底隔离双 Tokio Runtime——业务 I/O 与对象存储网络请求走 I/O Runtime，DataFusion 算子执行流通过 `tokio::runtime::Handle::spawn` 固定派发到独立的计算线程池 Runtime。
 
 #### 故障 6：高基数 `GROUP BY` 吞吐异常偏低
-- **排查要点**：检查是否使用了只实现 `Accumulator` 而未实现 **`GroupsAccumulator`** 的自定义 UDAF；其次确认查询中所有累加器是否支持 `convert_to_state`（这是 `SkipAggregationProbe` 生效的前提），并在需要时调整 `datafusion.execution.skip_partial_aggregation_probe_ratio_threshold`（默认 `0.8`）与 `datafusion.execution.skip_partial_aggregation_probe_rows_threshold`（默认 `100_000`）。
+- **排查要点**：检查是否使用了只实现 `Accumulator` 而未实现 **`GroupsAccumulator`** 的自定义 UDAF（用户自定义聚合函数，User-Defined Aggregate Function）；其次确认查询中所有累加器是否支持 `convert_to_state`（这是 `SkipAggregationProbe` 生效的前提），并在需要时调整 `datafusion.execution.skip_partial_aggregation_probe_ratio_threshold`（默认 `0.8`）与 `datafusion.execution.skip_partial_aggregation_probe_rows_threshold`（默认 `100_000`）。
 
 ### 3. 生产上线前检查清单（Production Readiness Checklist）
 
